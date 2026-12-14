@@ -1,0 +1,15 @@
+` @extends Node
+` @tool
+` Runs in the editor because of @tool: _ready/_process are called while the
+` scene is open in the editor, exactly like in a game.
+
+class ToolNode:
+    Public int ticks = 0
+
+    Public func _ready(child: self) -> nothing:
+        printl("TOOL: _ready in the editor, name=" + engine_name())
+
+    Public func _process(child: self, float(delta)) -> nothing:
+        self.ticks = self.ticks + 1
+        if (self.ticks <= 2):
+            printl("TOOL: _process tick " + str(self.ticks))

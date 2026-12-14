@@ -1,0 +1,6 @@
+` @extends Node
+` @tool
+` Unattached tool script: the editor registers it as a tool global class.
+class ToolProbe:
+    Public func _ready(child: self) -> nothing:
+        printl("tool script ready in the editor")

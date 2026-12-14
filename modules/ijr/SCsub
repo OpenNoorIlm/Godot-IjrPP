@@ -1,0 +1,43 @@
+#!/usr/bin/env python
+from misc.utility.scons_hints import *
+
+Import("env")
+Import("env_modules")
+
+env_ijr = env_modules.Clone()
+
+# The Ijr++ front end lives in the parent checkout, i.e. when this module is at
+# <IjrPP>/godot/modules/ijr the sources are at <IjrPP>/src.
+ijr_src = "#../src"
+
+# Ijr++ reports syntax errors with C++ exceptions, while Godot builds with
+# -fno-exceptions by default. Exceptions never cross the module boundary: they
+# are caught inside IjrScript::reload().
+env_ijr["CXXFLAGS"] = [flag for flag in env_ijr["CXXFLAGS"] if flag != "-fno-exceptions"]
+env_ijr.Prepend(CPPPATH=[ijr_src])
+
+env_ijr.add_source_files(env.modules_sources, "*.cpp")
+
+# Ijr++ front end + interpreter: enough to validate .ijr sources and execute
+# them through IjrScriptInstance.
+ijr_sources = [
+    "lexer/lexer.cpp",
+    "parser/ast.cpp",
+    "parser/parser.cpp",
+    "sema/sema.cpp",
+    "interp/interp.cpp",
+]
+
+# These sources are outside the Godot checkout, where Godot's object
+# redirection does not reach (it only redirects paths under the checkout or its
+# parent). Build them with redirection disabled into bin/obj/external, so no
+# .o files are written into the parent Ijr++ tree.
+env_ijr_external = env_ijr.Clone()
+env_ijr_external["redirect_build_objects"] = False
+for source in ijr_sources:
+    env.modules_sources.append(
+        env_ijr_external.StaticObject(
+            "#bin/obj/external/ijrpp/" + source[:-4],
+            env_ijr_external.File(ijr_src + "/" + source),
+        )
+    )

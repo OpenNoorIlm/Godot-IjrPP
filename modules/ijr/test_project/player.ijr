@@ -1,0 +1,32 @@
+` @extends Node
+` Player.ijr - executed by Godot through IjrScriptInstance.
+
+func _ready() -> nothing:
+    printl("hello from Ijr _ready on " + engine_name())
+    engine_set("name", "Node" + owner_id())
+    printl("new name: " + engine_name())
+    printl("owner id: " + owner_id())
+    printl("int result: " + engine_call("get_answer"))
+    printl("str result: " + engine_call("get_greeting"))
+    printl("float result: " + engine_call("get_pi"))
+    printl("bool result: " + engine_call("get_flag"))
+    engine_call2("set_meta", "ticks", "0")
+
+func _process(float(delta)) -> nothing:
+    ticks := int(engine_call1("get_meta", "ticks")) + 1
+    engine_call2("set_meta", "ticks", str(ticks))
+    printl("process tick " + str(ticks) + " on " + engine_name() + ", delta=" + str(delta))
+    if (ticks >= 2):
+        engine_call_on(engine_call("get_tree"), "quit")
+
+func get_answer() -> int:
+    return 42
+
+func get_greeting() -> str:
+    return "hello from get_greeting"
+
+func get_pi() -> float:
+    return 3.14159
+
+func get_flag() -> bool:
+    return true

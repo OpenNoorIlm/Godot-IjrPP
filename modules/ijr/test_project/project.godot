@@ -1,0 +1,12 @@
+; Engine configuration file.
+; Test project for the Ijr++ script module.
+config_version=5
+
+[application]
+
+config/name="Ijr Module Test"
+run/main_scene="res://main.tscn"
+
+[rendering]
+
+renderer/rendering_method="gl_compatibility"

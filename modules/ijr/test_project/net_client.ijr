@@ -1,0 +1,47 @@
+` @extends Node
+` ENet RPC client: connects to net_server.tscn, calls RPCs on it, and receives
+` the server's reply RPC (vector/quaternion/object arguments).
+` @rpc("any_peer", "call_local", "reliable") take_hit
+` @rpc("any_peer", "call_local", "reliable") sync_state
+` @rpc("any_peer", "call_local", "reliable") request_state
+` @rpc("any_peer", "call_local", "reliable") state_reply
+
+class NetClient:
+    Public func _ready(child: self) -> nothing:
+        peer := engine_new("ENetMultiplayerPeer")
+        printl("client create_client=" + engine_call_on2(peer, "create_client", "127.0.0.1", "7799"))
+        api := engine_call("get_multiplayer")
+        engine_set_on(api, "multiplayer_peer", peer)
+        engine_connect_on(api, "connected_to_server", "on_connected")
+        engine_connect_on(api, "connection_failed", "on_failed")
+
+    Public func sync_state(child: self, Vector2(pos), Node(who), Quaternion(rot)) -> nothing:
+        printl("sync_state pos=" + str(pos.x) + "," + str(pos.y) + " who=" + str(who) + " rot.w=" + str(rot.w))
+
+    Public func take_hit(child: self, int(amount)) -> nothing:
+        printl("client take_hit(" + str(amount) + ")")
+
+    Public func request_state(child: self, int(peer_id), str(who)) -> nothing:
+        printl("client request_state (unexpected)")
+
+    ` The server's reply: the values the request would return, as an RPC
+    ` callback in the return direction.
+    Public func state_reply(child: self, Vector2(pos), Quaternion(rot), Node(who)) -> nothing:
+        printl("client state_reply pos=" + str(pos.x) + "," + str(pos.y) + " rot.w=" + str(rot.w) + " who=" + str(who))
+
+    Public func on_connected(child: self) -> nothing:
+        my_id := engine_call_on(engine_call("get_multiplayer"), "get_unique_id")
+        printl("client connected, id=" + my_id)
+        rpc_id(1, "take_hit", 7)
+        rpc_id(1, "sync_state", str(vec2("(3, 4)")), owner_id(), str(quaternion("(0, 0, 0, 1)")))
+        rpc_id(1, "request_state", my_id, owner_id())
+        timer := engine_call_on1(engine_call("get_tree"), "create_timer", "2.0")
+        engine_connect_on(timer, "timeout", "on_done")
+
+    Public func on_done(child: self) -> nothing:
+        printl("client done")
+        engine_call_on(engine_call("get_tree"), "quit")
+
+    Public func on_failed(child: self) -> nothing:
+        printl("client connection failed")
+        engine_call_on(engine_call("get_tree"), "quit")

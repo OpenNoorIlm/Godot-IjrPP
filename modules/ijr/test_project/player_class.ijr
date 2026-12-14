@@ -1,0 +1,188 @@
+` @extends Node
+` Class-based Ijr script: members persist between calls, self is the
+` script object and also exposes the engine helpers.
+` @export_range(0, 200, 5) speed
+` @export_multiline note
+` @export_range(0, 50) items
+` @export_file("*.cfg") save_file
+` @export_dir data_dir
+` @export_color_no_alpha tint_no_alpha
+` @export_node_path("Node", "Node2D") target_path
+` @export_placeholder("type here") title
+` @rpc("any_peer", "call_local", "reliable") take_damage
+` @rpc("any_peer", "call_local", "reliable") hit
+` @rpc("any_peer", "call_local", "reliable") move
+` @rpc("any_peer", "call_local", "reliable") poke
+
+class Player:
+    Public int ticks = 0
+    Public int speed = 10
+    Public str label = "player"
+    Public str note = "single line"
+    Public bool alive = true
+    Public int dyn = 0
+    Public array[int] items = [1, 2, 3]
+    Public int mode = 0
+    Public static int MODE_IDLE = 0
+    Public static int MODE_RUN = 1
+    Public Node target
+    Public Vector2 pos
+    Public Color tint
+    Public Rect2 area
+    Public Transform3D xform
+    Public Quaternion rot
+    Public Basis bas
+    Public Plane cut
+    Public str save_file = ""
+    Public str data_dir = ""
+    Public Color tint_no_alpha
+    Public NodePath target_path
+    Public str title = ""
+    signal ticked: int
+    signal woke: int
+
+    Public func _init(child: self) -> nothing:
+        printl("class _init, speed=" + str(self.speed))
+
+    Public func _get_property_list(child: self) -> array[str]:
+        return ["dynamic_hp:int:1:0,100", "dynamic_label:str"]
+
+    Public func _get(child: self, name: str) -> Dyn:
+        if (name == "extra"):
+            return self.dyn
+        if (name == "dynamic_hp"):
+            return self.dyn + 1
+        return null
+
+    Public func _set(child: self, name: str, int(value)) -> nothing:
+        if (name == "extra"):
+            self.dyn = value
+
+    Public func _ready(child: self) -> nothing:
+        printl("class _ready on " + self.get_name() + ", speed=" + str(self.speed) + ", label=" + self.label + ", alive=" + str(self.alive))
+        printl("class _ready engine get speed=" + engine_get("speed"))
+        printl("multiline note from Godot:")
+        printl(self.note)
+        printl("engine get note:")
+        printl(engine_get("note"))
+        printl("_get extra before set: '" + engine_get("extra") + "'")
+        engine_set("extra", "7")
+        printl("_get extra after set: '" + engine_get("extra") + "'")
+
+        printl("array items from Godot: " + str(self.items) + " engine=" + engine_get("items"))
+        pl := engine_call("get_property_list")
+        at := pl.find("speed")
+        start := at - 60
+        if (start < 0):
+            start = 0
+        printl("property list around speed: " + pl.substr(start, 130))
+        at = pl.find("dynamic_hp")
+        printl("dynamic property in list: " + pl.substr(at, 60))
+        printl("dynamic_hp value: " + engine_get("dynamic_hp"))
+        at = pl.find("IDLE,RUN")
+        printl("mode enum hint: " + pl.substr(at - 80, 110))
+        at = pl.find("0,50")
+        printl("items range hint: " + pl.substr(at - 80, 110))
+        printl("pos member: x=" + str(self.pos.x) + " y=" + str(self.pos.y) + " engine=" + engine_get("pos"))
+        self.pos.x = 5.0
+        engine_set("pos", str(self.pos))
+        printv := engine_get("pos")
+        printl("pos after edit: " + str(self.pos) + " engine=" + printv)
+        printl("tint member: r=" + str(self.tint.r) + " g=" + str(self.tint.g) + " b=" + str(self.tint.b))
+        printl("area member: x=" + str(self.area.x) + " w=" + str(self.area.w) + " engine=" + engine_get("area"))
+        printl("xform origin: " + str(self.xform.origin.x) + "," + str(self.xform.origin.y) + "," + str(self.xform.origin.z))
+        printl("quat: x=" + str(self.rot.x) + " w=" + str(self.rot.w) + " engine=" + engine_get("rot"))
+        printl("basis: x_axis.x=" + str(self.bas.x_axis.x) + " z_axis.z=" + str(self.bas.z_axis.z) + " engine=" + engine_get("bas"))
+        printl("plane: normal.y=" + str(self.cut.normal.y) + " d=" + str(self.cut.d) + " engine=" + engine_get("cut"))
+        printl("awaiting the tick source")
+        await ijr::after(2, null)
+        printl("timer await done")
+
+        ` Host awaitable: the signal fires from a worker thread while the
+        ` interpreter blocks, the host source completes the awaitable.
+        await_signal(owner_id(), "woke")
+        emit_later(owner_id(), "woke", 20, 99)
+        printl("await: before")
+        value := await __ijr_await
+        printl("await: resumed with " + str(value))
+        at = pl.find("save_file")
+        printl("save_file hint: " + pl.substr(at, 90))
+        at = pl.find("data_dir")
+        printl("data_dir hint: " + pl.substr(at, 90))
+        at = pl.find("tint_no_alpha")
+        printl("tint hint: " + pl.substr(at, 90))
+        at = pl.find("target_path")
+        printl("node path hint: " + pl.substr(at, 90))
+        printl("debug members of this frame:")
+        printl(debug_members())
+
+        ` Multiple classes per file: Extra has its own persistent object.
+        extra := __ijr_self_Extra()
+        printl("Extra.boost() = " + str(extra.boost()) + " bonus=" + str(extra.bonus))
+        extra.bonus = 50
+        printl("Extra.boost() after set = " + str(extra.boost()))
+
+        ` Object member: by convention the field holds an instance-id handle.
+        self.target = engine_call("get_parent")
+        printl("target member text: " + str(self.target))
+        printl("target through engine_get: " + engine_get("target"))
+
+        ` Value semantics: := copies, an explicit pointer aliases.
+        alias := self
+        alias.speed = 77
+        printl("after alias.speed = 77: self.speed = " + str(self.speed))
+        Player* pointer = self
+        pointer.speed = 99
+        printl("after pointer.speed = 99: self.speed = " + str(self.speed))
+
+        self.connect("ticked", "on_ticked")
+        ` await_signal: one-shot connection through the completion object.
+        await_signal_cb(owner_id(), "ticked", "on_awaited")
+
+        ` RPC: the config above is read by the multiplayer layer.
+        printl("rpc config: " + engine_call_on(engine_call("get_script"), "get_rpc_config"))
+        rpc("take_damage")
+        rpc_id(1, "take_damage")
+        rpc("hit", 7, 1.5, "orc", true)
+        rpc_id(1, "hit", 9, 2.5, "troll", false)
+        rpc("move", "(3, 4)")
+        rpc("poke", owner_id(), str(vec2("(9, 8)")))
+
+    Public func _process(child: self, float(delta)) -> nothing:
+        self.ticks = self.ticks + 1
+        self.speed = self.speed + 1
+        emit ticked(self.ticks)
+        printl("class tick " + str(self.ticks) + " speed=" + str(self.speed) + " delta=" + str(delta))
+        if (self.ticks == 1):
+            printl("reloading script, state is ticks=" + str(self.ticks) + " speed=" + str(self.speed))
+            reload_script()
+        if (self.ticks >= 2):
+            printl("after reload: ticks=" + str(self.ticks) + " speed=" + str(self.speed))
+            engine_call_on(engine_call("get_tree"), "quit")
+
+    Public func take_damage(child: self, int(amount)) -> nothing:
+        printl("take_damage(" + str(amount) + ") executed")
+
+    Public func hit(child: self, int(amount), float(scale), str(who), bool(crit)) -> nothing:
+        printl("hit(" + str(amount) + ", " + str(scale) + ", " + who + ", " + str(crit) + ") executed")
+
+    Public func poke(child: self, Node(who), Vector2(pos)) -> nothing:
+        printl("poke who.name=" + engine_call_on(str(who), "get_name") + " pos.x=" + str(pos.x) + " pos.y=" + str(pos.y))
+
+    Public func move(child: self, Vector2(pos)) -> nothing:
+        printl("move(" + str(pos) + ") executed, x=" + str(pos.x) + " y=" + str(pos.y))
+
+    Public func on_awaited(child: self, int(value)) -> nothing:
+        printl("awaited ticked(" + str(value) + ") resumed")
+
+    Public func on_ticked(child: self, int(value)) -> nothing:
+        printl("signal ticked(" + str(value) + ") received")
+        ` Nested Ijr call: the debug stack shows the real call chain.
+        printl("debug stack:")
+        printl(debug_stack())
+
+class Extra:
+    Public int bonus = 5
+
+    Public func boost(child: self) -> int:
+        return self.bonus + 1

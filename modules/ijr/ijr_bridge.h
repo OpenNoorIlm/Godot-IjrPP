@@ -1,0 +1,129 @@
+/**************************************************************************/
+/*  ijr_bridge.h                                                          */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
+#pragma once
+
+#include "core/object/object.h"
+#include "ijr_script.h"
+#include "core/string/string_name.h"
+#include "core/templates/hash_map.h"
+#include "core/variant/variant.h"
+
+#include <memory>
+#include <vector>
+
+namespace Ijr {
+struct FuncDecl;
+struct Program;
+class Interpreter;
+} // namespace Ijr
+
+/**
+ * Executes Ijr++ functions for one attached script instance.
+ *
+ * The upstream interpreter only exposes `Interpreter::run(Program&)`, which
+ * executes the program's `main()` and talks to the outside world through
+ * std::cout / std::cin. The bridge drives it without patching the upstream
+ * sources:
+ *
+ * - Before every script call it appends a generated `main()` to the script's
+ *   program which calls the requested Ijr function and reports the result on
+ *   stdout as a length-prefixed marker.
+ * - While the interpreter runs, std::cout / std::cin / std::cerr are
+ *   redirected. Marker lines are consumed here, every other line is forwarded
+ *   to Godot's print().
+ * - Prelude functions injected into every script (`engine_get`, `engine_call`,
+ *   ...) emit host request lines. The bridge executes the request against the
+ *   owner object and feeds the answer back through std::cin.
+ *
+ * Values cross the boundary as plain Ijr values: int, float, bool, str and
+ * null map to Godot Variants directly, Godot objects are passed as string
+ * instance-id handles.
+ */
+// Debug information for IjrLanguage's ScriptLanguage debugger hooks: the
+// bridge's own dispatch stack (level 0 is the innermost call).
+int ijr_debug_stack_depth();
+bool ijr_debug_stack_frame(int p_level, String *r_function, String *r_source, int *r_line, StringName *r_class = nullptr, Object **r_owner = nullptr);
+
+struct HostAwaitRuntime;
+
+class IjrInterpreterBridge {
+public:
+	IjrInterpreterBridge(Object *p_owner, const Ref<IjrScript> &p_script, Ijr::Program *p_program);
+	~IjrInterpreterBridge();
+
+	// Ijr source injected into every script: helpers implementing the
+	// Godot <-> Ijr host protocol (owner access, engine calls, print routing).
+	static String get_prelude_source();
+
+	// Value conversion used by the script instance for properties.
+	static String variant_to_text(const Variant &p_value);
+	Variant text_to_variant(const String &p_text, Variant::Type p_type) const;
+
+
+	Variant call(const StringName &p_method, const Variant **p_args, int p_argcount, Callable::CallError &r_error);
+
+	// Hot reload: switch to the script's new program without losing the
+	// interpreter (its static storage holds the persistent script object).
+	void reload(Ijr::Program *p_program, const HashMap<StringName, IjrScript::FunctionInfo> &p_functions);
+
+private:
+	struct Function {
+		Ijr::FuncDecl *decl = nullptr;
+		bool class_method = false;
+		bool is_static = false;
+		StringName class_name;
+		int line = -1;
+		String source_path;
+	};
+
+	Object *owner = nullptr;
+	Ijr::Program *program = nullptr;
+	HashMap<StringName, Function> functions;
+	Vector<Ref<RefCounted>> created_refs; // keeps engine_new() objects alive
+	std::unique_ptr<Ijr::Interpreter> interpreter;
+	std::unique_ptr<HostAwaitRuntime> await_runtime;
+
+	// Dispatch entry points are parsed once per (function, argument count)
+	// and then moved in and out of the script's program around each run.
+	std::vector<std::unique_ptr<Ijr::FuncDecl>> dispatch_cache;
+	HashMap<StringName, Ijr::FuncDecl *> dispatch_index;
+
+	Ijr::FuncDecl *_get_dispatch(const StringName &p_key, const Function &p_function, int p_argcount);
+	void _install_dispatch(Ijr::FuncDecl *p_entry);
+	void _uninstall_dispatch(Ijr::FuncDecl *p_entry);
+	Variant::Type _signal_argument_type(const StringName &p_signal);
+	void _poll_host_source();
+	Object *_resolve_handle(const std::string &p_handle) const;
+	Variant _text_to_variant(const String &p_text, Variant::Type p_type) const;
+	void _set_property(Object *p_target, const StringName &p_name, const String &p_text);
+	std::string _handle_host_op(const std::string &p_op, const std::string &p_payload);
+	std::string _call_method(Object *p_target, const StringName &p_method, const std::vector<std::string> &p_fields, size_t p_first);
+};

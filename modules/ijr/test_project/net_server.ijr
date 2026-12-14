@@ -1,0 +1,43 @@
+` @extends Node
+` ENet RPC server: run this scene in one process while net_client.tscn runs
+` in another (see README).
+` @rpc("any_peer", "call_local", "reliable") take_hit
+` @rpc("any_peer", "call_local", "reliable") sync_state
+` @rpc("any_peer", "call_local", "reliable") request_state
+` @rpc("any_peer", "call_local", "reliable") state_reply
+
+class NetServer:
+    Public int hits = 0
+
+    Public func _ready(child: self) -> nothing:
+        peer := engine_new("ENetMultiplayerPeer")
+        printl("server create_server=" + engine_call_on1(peer, "create_server", "7799"))
+        api := engine_call("get_multiplayer")
+        engine_set_on(api, "multiplayer_peer", peer)
+        printl("server unique id=" + engine_call_on(api, "get_unique_id"))
+        timer := engine_call_on1(engine_call("get_tree"), "create_timer", "4.0")
+        engine_connect_on(timer, "timeout", "on_timeout")
+
+    Public func on_timeout(child: self) -> nothing:
+        printl("server timeout")
+        engine_call_on(engine_call("get_tree"), "quit")
+
+    Public func sync_state(child: self, Vector2(pos), Node(who), Quaternion(rot)) -> nothing:
+        printl("server sync_state pos=" + str(pos.x) + "," + str(pos.y) + " rot.w=" + str(rot.w) + " who handle=" + str(who))
+
+    Public func take_hit(child: self, int(amount)) -> nothing:
+        self.hits = self.hits + amount
+        printl("server take_hit(" + str(amount) + "), total=" + str(self.hits))
+
+    ` Request/response: the client asks, the server computes the values a
+    ` method would return and sends them back to the caller as an RPC callback
+    ` (the return direction). `who` is the caller's object handle, echoed back.
+    Public func request_state(child: self, int(peer_id), str(who)) -> nothing:
+        printl("server request_state from peer " + str(peer_id) + " who=" + who)
+        pos := vec2("(1.5, 2.5)")
+        rot := quaternion("(0, 0, 0.707107, 0.707107)")
+        rpc_id(peer_id, "state_reply", str(pos), str(rot), who)
+
+    ` Declared so rpc_id() knows the reply's argument types when sending.
+    Public func state_reply(child: self, Vector2(pos), Quaternion(rot), str(who)) -> nothing:
+        printl("server state_reply (unexpected)")

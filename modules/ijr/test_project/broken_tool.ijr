@@ -1,0 +1,8 @@
+` @extends Node
+` @tool
+` Deliberately broken: the editor must report this parse error through the
+` script error handler (the editor's error list), not crash.
+
+class BrokenTool:
+    Public func _ready(child: self) -> nothing
+        printl("this line never runs")

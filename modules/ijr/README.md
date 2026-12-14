@@ -1,0 +1,377 @@
+# Ijr++ script module for Godot
+
+Runs [Ijr++](../../../README.md) code as a Godot script language.
+
+- `.ijr` files load as `IjrScript` resources (lexer + parser + semantic check
+  from the Ijr++ checkout at `../../src`); the parsed AST is kept.
+- Attached scripts execute through the upstream tree-walking interpreter
+  (`src/interp/interp.cpp`), one `IjrScriptInstance` per object.
+- `_ready()`, `_process(delta)`, `_physics_process(delta)`, `_enter_tree()`,
+  `_exit_tree()`, `_notification(what)`, `_init()` and every other engine
+  virtual that calls into the script are dispatched to Ijr functions of the
+  same name.
+
+## Directives
+
+Comment lines at the top of the file configure the script (the Ijr lexer
+drops comments, the module scans them):
+
+```ijr
+` @extends Node                 base class (default Object)
+` @tool                         also run in the editor (like GDScript @tool)
+` @export_range(0, 200, 5) speed inspector range hint for a field
+` @export_enum("Idle", "Run") state
+` @export_multiline note
+` @export_flags("A", "B") mask
+` @export_file("*.cfg") save_file
+` @export_dir data_dir
+` @export_color_no_alpha tint
+` @export_node_path("Node", "Node2D") target_path
+` @export_placeholder("type here") title
+` @export_exp_easing curve
+` @rpc("any_peer", "call_local", "reliable") take_damage
+```
+
+Hints can also be derived automatically:
+
+- `array[T]` members get the typed-array hint for `T` (`2/1:0,50` for an
+  `array[int]` with a range directive),
+- an `int` member `mode` picks up an enum from the class constants
+  `MODE_IDLE`, `MODE_RUN`, ... (declaration order).
+
+## Script classes
+
+Every class of the file is a script class. Each class's methods are engine
+entry points, its fields are script properties and its `signal` fields are
+Godot signals. One instance of every class is kept alive per attached object,
+so **fields persist between calls** and between hot reloads. The class named
+like the file (or the first class with engine entry points, or the first
+class) is the primary one reported by `get_global_name()`:
+
+```ijr
+` @extends Node
+` @export_range(0, 100, 1) speed
+
+class Player:
+    Public int ticks = 0
+    Public int speed = 10
+    signal ticked: int
+
+    Public func _init(child: self) -> nothing:
+        printl("_init")
+
+    Public func _ready(child: self) -> nothing:
+        self.connect("ticked", "on_ticked")
+
+    Public func _process(child: self, float(delta)) -> nothing:
+        self.ticks = self.ticks + 1
+        emit ticked(self.ticks)
+
+    Public func on_ticked(child: self, int(value)) -> nothing:
+        printl("ticked " + str(value))
+```
+
+- `self` is the script object. It also inherits the `__IjrEngine` proxy, so
+  `self.get_name()`, `self.get_prop("name")`, `self.set_prop(...)`,
+  `self.call_method("get_tree")`, `self.emit_signal(name)`,
+  `self.connect(signal, callback)` work.
+- Members are script properties: `int`, `float`, `bool`, `str`, `array[T]`
+  (as `ARRAY`, elements converted through `T`) and Godot classes (`OBJECT`
+  with the class name; values are instance-id handles). They show up in the
+  inspector (with the hints above), can be set from `.tscn` files and are
+  readable/writable from Godot (`set`/`get`). Other field types stay Ijr-only.
+- `_get(name)` / `_set(name, value)` are called for properties the script does
+  not declare (Godot's property fallbacks).
+- `_get_property_list()` returns extra properties as an `array[str]` of
+  `"name:type[:hint[:hint_string]]"` specs, merged with the static member list.
+- Every class gets its own persistent object, reachable with
+  `__ijr_self_<Class>()`; `__ijr_self()` is the primary class.
+- `x := self` keeps referring to the same script object (the holder accessor
+  returns a pointer, and pointer values are not copied). Other Ijr objects
+  still have value semantics: use `Player* p = object` to alias one.
+- `signal` fields are real Godot signals; `emit sig(args)` is supported
+  (rewritten to the host helper), as are `self.connect(...)` and
+  `engine_connect(...)`.
+- `InMySelf` constructors run when the script object is created; `_init` runs
+  when the instance is created.
+- `get_global_name()` returns the class name, so the editor registers it as a
+  global class (`class_name` equivalent).
+
+Free-function scripts keep working without a class (`func _ready() -> nothing:`
+at the top level), but then there is no `self` and no persistent member storage.
+
+` @tool` follows the same rule as GDScript: in the editor only tool scripts get
+a live instance (`IjrScript::can_instantiate()` is
+`valid && (tool || scripting_enabled)`); other scripts get a placeholder, so
+their code does not run while editing.
+
+## Properties and animation
+
+Members are real script properties, and indexed property paths work on them
+(`Object::get_indexed`/`set_indexed`, what `Tween` and `AnimationMixer` use):
+
+- `array[T]` elements are addressable as `"member:index"` - `get_indexed`
+  returns the element converted through `T`, `set_indexed` writes it back
+  through the script's setter. `Tween.tween_property(node, "items:1", ...)`
+  animates one element.
+- Godot class members (`OBJECT`) and vector-like members resolve the same way.
+- This needs a small engine change: `Variant::get_named`/`set_named` fall back
+  to the Variant's indexed accessors for numeric names on `Array`
+  (`core/variant/variant_setget.cpp`), since stock Godot has no named access on
+  arrays.
+
+```ijr
+tween := engine_call("create_tween")
+engine_call_on4(tween, "tween_property", owner_id(), "items:2", vint(99), "0.2")
+```
+
+## Engine bindings
+
+Injected into every script:
+
+| function | effect |
+| --- | --- |
+| `owner_id() -> str` | instance id of the object the script is attached to |
+| `engine_name() -> str` | `get_name()` of the owner |
+| `engine_get(name) -> str` | read a property of the owner |
+| `engine_set(name, value)` | write a property (converted to its declared type) |
+| `engine_call(name) -> str` | call an owner method |
+| `engine_call1/2(name, a[, b])` | same with arguments |
+| `engine_call_on(target, name)` / `engine_call_on1..4(...)` | call a method on another object (instance-id handle) |
+| `engine_emit(name)` / `engine_emit1(name, value)` | emit a signal of the owner |
+| `engine_connect(signal, callback)` | connect an owner signal to a script method |
+| `engine_print(text)` | print through Godot |
+| `reload_script()` | hot reload this script (dev helper) |
+| `debug_stack() -> str` | current Ijr call stack (function, file:line) |
+| `debug_members() -> str` | members of the current frame's script class |
+| `rpc(name, args...)` / `rpc_id(peer, name, args...)` | multiplayer RPC (see `@rpc`) |
+| `await_signal(target, signal)` | one-shot signal wait; returns the awaitable to `await` (see `await`) |
+| `await_signal_cb(target, signal, callback)` | one-shot wait that calls an Ijr function when the signal fires |
+| `emit_later(target, signal, delay_ms, value)` | test helper: emit a signal after a delay |
+| `vint/vfloat/vbool/vstr/vnull(value)` | typed value for an engine method's `Variant` parameter |
+| `vec2(text)` / `vec3(text)` / `color(text)` | parse engine text into a vector object |
+| `engine_vec2(name)` / `engine_vec3(name)` / `engine_color(name)` | typed engine reads |
+
+`print`/`printl` go to Godot's output. `int`, `float`, `bool`, `str` and `null`
+cross the boundary directly; Godot objects cross as string instance-id
+handles. Text travels as byte codes over a length-prefixed protocol, so
+multiline strings survive in both directions.
+
+## Vector-like values
+
+The interpreter has no Vector2/Vector3/Color/... value kind, so the module's
+prelude defines the classes `Vec2(x, y)`, `Vec3(x, y, z)`, `Color(r, g, b, a)`,
+`Rect2(x, y, w, h)`, `Transform2D(x_axis, y_axis, origin)`,
+`Transform3D(x_axis, y_axis, z_axis, origin)`, `AABB(position, size)`,
+`Quaternion(x, y, z, w)`, `Basis(x_axis, y_axis, z_axis)`, `Plane(normal, d)`
+and `Projection(xx, xy, ... ww)`.
+They are used everywhere a Godot built-in value crosses the boundary:
+
+- script arguments (`_process`-style calls, RPC arguments, method calls) are
+  rebuilt as objects, so `v.x` works,
+- vector-typed members are real Godot properties (`Vector2`, `Vector3`,
+  `Color`) whose Ijr value is the object, defaulting to a zero object,
+- engine results arrive as text and convert with `vec2()`/`vec3()`/`color()`/
+  `rect2()`/`transform2d()`/`transform3d()`/`aabb()` (or the typed
+  `engine_vec2()`/... readers).
+
+The names `Vec2`, `Vec3`, `Color`, `Rect2`, `Transform2D`, `Transform3D`,
+`AABB`, `Quaternion`, `Basis`, `Plane` and `Projection` are reserved by the
+module.
+
+## Execution model
+
+The interpreter is driven through generated dispatch entry points:
+
+- One entry point is parsed per (function, argument count) and cached, so
+  repeated calls (e.g. `_process` every frame) do not re-parse anything.
+- Argument values are fed through the input stream rather than embedded in
+  the generated code, which is what makes the cache possible.
+- The interpreter's static-field storage keeps the script object alive
+  between runs; that is how members persist without the upstream API
+  providing persistent globals.
+- On reload, live instances switch to the new program while keeping their
+  script object.
+
+## Building and testing
+
+```sh
+# from the Godot checkout
+scons platform=linuxbsd target=editor -j$(nproc)
+
+# main test project (scripts, properties, signals, hot reload, await, RPC local)
+bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project
+
+# individual scenes
+bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res://await_test.tscn
+bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res://property_test.tscn
+bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res://cross_frame.tscn   # expected to show the blocking limit
+bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res://net_server.tscn &
+bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res://net_client.tscn
+
+# editor integration (@tool execution, script error reporting)
+bin/godot.linuxbsd.editor.x86_64 --headless --editor --path modules/ijr/test_project res://tool_scene.tscn --quit-after 120
+bin/godot.linuxbsd.editor.x86_64 --headless --editor --path modules/ijr/test_project res://error_scene.tscn --quit-after 120
+```
+
+The test project attaches free-function and class-based scripts to nodes,
+prints from `_ready`/`_process`, calls engine methods and properties, uses
+signals, `_get`/`_set`, export hints, hot reload, `await`, indexed array
+properties/Tween, RPC over ENet and `@tool` editor execution.
+
+## RPC
+
+` @rpc("any_peer", "call_local", "reliable") method` fills
+`Script::get_rpc_config()` with the same dictionary GDScript produces
+(`rpc_mode`, `call_local`, `transfer_mode`, `channel`; a trailing number sets
+the channel, unknown method names get a warning), consumed by the multiplayer
+layer. `rpc("method", args...)` and `rpc_id(peer, "method", args...)` are
+available from Ijr; arguments are converted to the method's declared types.
+In a single-player run (`call_local`) the RPC executes locally.
+
+The generic `engine_new(class)`, `engine_set_on/get_on(target, ...)`,
+`engine_call_on1..4(...)` and `engine_connect_on(target, signal, callback)`
+bindings make the multiplayer API reachable, and `test_project/net_server.tscn`
++ `net_client.tscn` are an end-to-end ENet test covering both directions:
+
+- caller -> callee: `take_hit(int)`, `sync_state(Vector2, Node, Quaternion)`
+  (vector and object arguments converted to the declared types),
+- callee -> caller (the return direction): `request_state(peer, who)` makes the
+  server compute the values a method would return and send them back as a
+  reply RPC, `state_reply(Vector2, Quaternion, Node)`; the client decodes the
+  vector, quaternion and object handle.
+
+Expected output:
+
+```
+# server: server take_hit(7), total=7
+# server: server sync_state pos=3.000000,4.000000 rot.w=1.000000 who handle=...
+# server: server request_state from peer ... who=...
+# client: client connected, id=...
+# client: client state_reply pos=1.500000,2.500000 rot.w=0.707107 who=...
+# client: client done
+```
+
+Godot RPCs have no native return value, so a reply is a second RPC to the
+caller's peer id - the pattern the test uses.
+
+## Debugging
+
+`IjrLanguage` reports the bridge's real dispatch stack: level count, function
+names, source paths and line numbers (`debug_stack()` prints the same data
+from Ijr). `debug_get_stack_level_members` lists the script class members of
+a frame with their current values (`debug_members()`), `get_member_line()`
+resolves method and field lines from the source text, and
+`debug_get_stack_level_instance()` / `debug_get_current_stack_info()` return
+the frame's script instance and stack for the editor's stack trace panel.
+
+Editor error reporting: the `ScriptLanguage` API has no function to push
+messages into the editor's error list. Errors reach it through
+`_err_print_error` (the editor's `EditorLog` error handler and the remote
+debugger's `error` message). The module reports parse errors from
+`IjrScript::reload` with `ERR_HANDLER_SCRIPT` and runtime errors with
+`ERR_PRINT`, so both show up in the editor's error log (the `error_scene.tscn`
+test opens an intentionally broken `@tool` script and produces
+`SCRIPT ERROR: Parse Error: ... at: IjrScript::reload (res://broken_tool.ijr:7)`).
+
+What is not available, and why:
+
+- **Breakpoints**: this Godot version's `ScriptLanguage` has no breakpoint
+  virtuals (`get_breakpoints`/`set_breakpoint` do not exist), and pausing needs
+  line hooks in the interpreter. The debugger UI talks to the remote debugger
+  protocol instead.
+- **Locals and in-frame expressions**: the public interpreter surface
+  (`src/interp/interp.hpp`) is only
+  `run`, `repl`, `startSession`, `execCell`, `restartSession`,
+  `setModuleLoader`, `setModulePaths`. There is no locals access and no
+  eval-in-frame; `Env` is private to `src/interp/interp.cpp`.
+
+For those the parent repo must expose, per frame: the active `Env` chain
+(name/type/value of locals), an eval-in-frame entry point, and a line/call
+hook that can pause and resume execution.
+
+## `await`
+
+The Ijr++ interpreter implements `await` with stackful fibers (ABI 2+):
+`await e` suspends the fiber until the awaitable completes and the host driver
+(`driveAwait`) advances it. The interpreter also exposes host awaitable hooks
+(ABI 4): `Interpreter::create_host_awaitable(name)` returns a `HostAwaitable`
+the host completes from a callback, and `add_host_source(poll)` registers the
+host event-loop turn polled once per await turn. The module uses both.
+
+What works in a Godot script today:
+
+- `await ijr::after(ticks, value)` - the interpreter's tick-based timer source.
+- `value := await await_signal(target, "sig")` - `await_signal` connects the
+  Godot signal once through `IjrSignalAwaitable` and returns the host awaitable
+  bound to `__ijr_await`; the signal's resume callback queues its arguments and
+  the host source completes the awaitable. `await_signal(target, "sig")` as a
+  statement followed by `await __ijr_await` is equivalent. int/float/bool/str
+  signal arguments come back as the await value.
+- `await_signal_cb(target, "sig", "on_sig")` - callback style: it returns
+  immediately and the Ijr function runs when the signal fires, so it is truly
+  non-blocking and spans frames.
+- `emit_later(target, "sig", delay_ms, value)` - test helper that makes the
+  host source emit a signal after a delay.
+
+A blocking `await` cannot span Godot frames with the current interpreter:
+
+- `driveAwait()` loops synchronously on the calling thread until the awaitable
+  completes, and the host source runs inside that loop. Godot's main loop
+  (and therefore `_process`, timers, real signals) cannot advance meanwhile.
+- There is no hook to return from `Interpreter::run()` while the fiber is
+  suspended and resume it later: `Fiber` is a local of `runFiber()`, so
+  returning from `run()` destroys the suspended stack.
+- Evidence: the `cross_frame` test scene awaits a signal emitted by `_process`;
+  the interpreter instead hits its 10M-turn guard ("await: awaitable never
+  completed") and only then does `_process` run (frames 1, 2, 3).
+
+What the parent repo must expose for a non-blocking `await signal`: a
+resumable driver - e.g. `Interpreter::step_await()`/`resume()` (or a host
+source that can yield back to the host) plus a fiber whose lifetime is owned by
+the `Interpreter` instead of a local variable - so a suspended run can return
+to Godot and continue on a later frame.
+
+Nested async calls share one `__ijr_await` global binding (the interpreter has
+no per-frame binding API); only functions whose body contains `await` bind one,
+so nested synchronous calls (property getters, engine callbacks) no longer
+clobber an outer await. A per-run/per-frame binding API would remove the
+remaining nested-async limitation.
+
+The Godot half is in place: `IjrSignalAwaitable` is a one-shot `CallableCustom`
+around a signal with a resume callback, and the bridge wires it to
+`HostAwaitable::complete()`.
+
+## Locals and expression evaluation
+
+`src/interp` exposes no session API for locals or evaluation (the `Interpreter`
+public surface is only `run()`/`repl()`, and `Env` is private), so the debugger
+hooks for locals and in-frame expressions stay empty. They need the parent
+hooks described in "Debugging".
+
+## Known limitations
+
+- `await` works (fibers, host awaitables) but a blocking await cannot span
+  Godot frames; use `await_signal_cb` for that. No full debugger (see above).
+- Ijr values have value semantics (`x := self` is the exception because the
+  script object is reached through a pointer).
+- The interpreter has no host-callback hook: engine access goes through the
+  stream protocol, which costs a few conversions per call.
+- Godot class and pointer members stay Ijr-only (not script properties).
+- Other built-in Variant types (Rect2, Transform3D, ...) still cross as text;
+  only Vector2/Vector3/Color have Ijr object representations.
+- A `Variant`-typed engine argument is text unless wrapped with
+  `vint`/`vfloat`/`vbool`/`vstr`/`vnull`.
+
+## Parent-repo asks that remain
+
+1. **Resumable await driver**: `step_await()`/`resume()` (or a host source that
+   can yield), with the fiber owned by the `Interpreter`, so a blocking
+   `await signal` can span Godot frames.
+2. **Scoped host awaitable bindings**: bind an awaitable to a run/frame instead
+   of the global name `__ijr_await`, so nested async calls do not share it.
+3. **Debugger surface**: per-frame locals (the `Env` chain), eval-in-frame, and
+   a line/call hook that can pause and resume, for breakpoints and locals.
+4. **Non-blocking compiled await** (stage 1 in `docs/await_design.md`): the
+   state-machine/coroutine lowering, if the compiled backend should await
+   without blocking too.

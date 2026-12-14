@@ -1,0 +1,27 @@
+[gd_scene load_steps=3 format=3]
+
+[ext_resource type="Script" path="res://player.ijr" id="1"]
+[ext_resource type="Script" path="res://player_class.ijr" id="2"]
+
+[node name="Player" type="Node"]
+script = ExtResource("1")
+
+[node name="Player2" type="Node" parent="."]
+script = ExtResource("1")
+
+[node name="ClassPlayer" type="Node" parent="."]
+script = ExtResource("2")
+speed = 42
+label = "from inspector"
+note = "first line\nsecond line"
+items = [7, 8]
+pos = Vector2(3, 4)
+tint = Color(1, 0.5, 0.25, 1)
+area = Rect2(1, 2, 30, 40)
+xform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 5, 6, 7)
+rot = Quaternion(0, 0.707107, 0, 0.707107)
+bas = Basis(1, 0, 0, 0, 1, 0, 0, 0, 1)
+cut = Plane(0, 1, 0, 5)
+
+[node name="ClassPlayer2" type="Node" parent="."]
+script = ExtResource("2")

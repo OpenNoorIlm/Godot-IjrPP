@@ -1,0 +1,38 @@
+` @extends Node
+` await tests for the Ijr <-> Godot host integration.
+`
+` A - `await <signal>` as a fiber suspension: the signal is a one-shot
+`     connection (IjrSignalAwaitable) whose resume callback completes the host
+`     awaitable the interpreter is suspended on. The host source polls it.
+` B - the callback style (await_signal_cb): _ready returns immediately and the
+`     Ijr function runs in a later frame, with member state intact.
+
+class AwaitTest:
+    signal late: int
+    signal ticked: int
+    Public int frames = 0
+    Public int ticks_seen = 0
+
+    Public func _ready(child: self) -> nothing:
+        printl("await A: before, frames=" + str(self.frames))
+        emit_later(owner_id(), "late", 10, 7)
+        value := await await_signal(owner_id(), "late")
+        printl("await A: resumed value=" + str(value) + ", frames=" + str(self.frames))
+        self.frames = 100
+        printl("await A: member state after resume, frames=" + str(self.frames))
+
+        printl("await B: arming callback wait, frames=" + str(self.frames))
+        await_signal_cb(owner_id(), "ticked", "on_ticked")
+        printl("await B: _ready returned, main loop continues")
+
+    Public func _process(child: self, float(delta)) -> nothing:
+        self.frames = self.frames + 1
+        printl("frame " + str(self.frames) + ": emitting ticked")
+        emit ticked(self.frames)
+        if (self.frames >= 103):
+            printl("done: frames=" + str(self.frames) + " ticks_seen=" + str(self.ticks_seen))
+            engine_call_on(engine_call("get_tree"), "quit")
+
+    Public func on_ticked(child: self, int(value)) -> nothing:
+        self.ticks_seen = self.ticks_seen + 1
+        printl("await B: on_ticked(" + str(value) + ") in a later frame, frames=" + str(self.frames) + ", ticks_seen=" + str(self.ticks_seen))

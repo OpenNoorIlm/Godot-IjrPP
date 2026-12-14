@@ -1,0 +1,36 @@
+` @extends Node
+` Indexed property access (Variant "indexed mode") for array[T] members:
+` Object.get_indexed/set_indexed - the path Tween and AnimationMixer use -
+` address elements as "member:index", and a Tween animates one element.
+
+class PropertyTest:
+    Public array[int] items = [10, 20, 30]
+    Public array[Vector2] points
+    Public int frames = 0
+
+    Public func _ready(child: self) -> nothing:
+        self.points = [vec2("(0, 0)"), vec2("(1, 1)")]
+        printl("indexed: items=" + str(self.items) + " points=" + str(self.points))
+
+        ` Direct indexed get/set through Object.get_indexed/set_indexed.
+        printl("indexed: get items:1 -> " + engine_call_on1(owner_id(), "get_indexed", "items:1"))
+        engine_call_on2(owner_id(), "set_indexed", "items:1", "55")
+        printl("indexed: after items:1=55 -> " + str(self.items))
+        printl("indexed: get points:1 -> " + engine_call_on1(owner_id(), "get_indexed", "points:1"))
+        engine_call_on2(owner_id(), "set_indexed", "points:0", "(5, 6)")
+        printl("indexed: after points:0=(5,6) -> " + str(self.points))
+
+        ` A Tween animates one element of the array.
+        tween := engine_call("create_tween")
+        engine_connect_on(tween, "finished", "on_tween_done")
+        engine_call_on4(tween, "tween_property", owner_id(), "items:2", vint(99), "0.2")
+        printl("indexed: tween started for items:2")
+
+    Public func _process(child: self, float(delta)) -> nothing:
+        self.frames = self.frames + 1
+        if (self.frames > 600):
+            engine_call_on(engine_call("get_tree"), "quit")
+
+    Public func on_tween_done(child: self) -> nothing:
+        printl("indexed: tween done items=" + str(self.items) + " frames=" + str(self.frames))
+        engine_call_on(engine_call("get_tree"), "quit")

@@ -1,0 +1,22 @@
+` @extends Node
+` Limitation probe: awaiting a signal that Godot emits in a later frame.
+` The interpreter blocks the calling thread inside driveAwait(), so _process
+` (and therefore the main loop) cannot run while the await is pending: the
+` interpreter hits its 10M-turn guard before the signal could ever arrive.
+
+class CrossFrame:
+    signal later: int
+    Public int frames = 0
+
+    Public func _ready(child: self) -> nothing:
+        printl("cross: before awaiting a signal emitted by _process")
+        value := await await_signal(owner_id(), "later")
+        printl("cross: resumed with " + str(value))
+
+    Public func _process(child: self, float(delta)) -> nothing:
+        self.frames = self.frames + 1
+        printl("cross: _process frame " + str(self.frames))
+        if (self.frames == 2):
+            emit later(2)
+        if (self.frames >= 3):
+            engine_call_on(engine_call("get_tree"), "quit")

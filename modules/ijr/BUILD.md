@@ -1,0 +1,117 @@
+# Building the Ijr++ module for Godot
+
+## Prerequisites
+
+- **Godot source checkout** (the `godot/` directory), 4.9-dev. This module is
+  built as part of the engine, not as a GDExtension.
+- **Parent Ijr++ checkout** with its `src/` tree (lexer, parser, sema,
+  interpreter). The module compiles those sources directly.
+- **SCons**, **Python 3** and a C++17 compiler (the usual Godot build
+  requirements), plus the platform dependencies of a Godot editor build.
+
+Tested with Godot `f2547cfeea` (4.9.dev) and Ijr++ `0.9.0` (`fc17f2f`,
+interpreter ABI 4 with host awaitable hooks).
+
+## Checkout layout
+
+The SCsub locates the Ijr++ sources relative to the Godot checkout root with
+`ijr_src = "#../src"`, so the two repositories must be siblings:
+
+```
+<IjrPP>/                       parent Ijr++ checkout
+├── src/                       front end + interpreter compiled by the module
+│   ├── lexer/lexer.cpp
+│   ├── parser/ast.cpp
+│   ├── parser/parser.cpp
+│   ├── sema/sema.cpp
+│   └── interp/interp.cpp
+└── godot/                     Godot source checkout
+    └── modules/ijr/           this module
+```
+
+If the Godot checkout is not at `<IjrPP>/godot`, either move it there or change
+`ijr_src` in `modules/ijr/SCsub` to the Ijr++ source root.
+
+## Enabling the module
+
+Nothing to enable: SCons scans `modules/` and builds every directory that has
+a `config.py` (`can_build()` returns `True` here). Putting the directory at
+`godot/modules/ijr` is enough; there is no build option or `custom.py` entry.
+
+## Build
+
+```sh
+cd godot
+scons platform=linuxbsd target=editor -j12
+```
+
+The editor binary is `bin/godot.linuxbsd.editor.x86_64`. A clean build takes
+~45 minutes on 12 cores; an incremental build after a module change ~1 minute.
+
+Apply the core patch in [CORE_CHANGES.md](CORE_CHANGES.md) first if you want
+indexed `array[T]` property access (Tween/animation). It is the only change
+outside `modules/ijr/`.
+
+## Test project
+
+All tests run headless from the Godot checkout:
+
+```sh
+cd godot
+bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project
+```
+
+The main scene (`main.tscn`) attaches free-function and class-based scripts,
+prints from `_ready`/`_process`, calls engine methods and properties, uses
+signals, `_get`/`_set`, export hints, hot reload, `await` and quits after two
+frames.
+
+### Individual scenes
+
+| scene | command (after `--headless --path modules/ijr/test_project`) | checks |
+| --- | --- | --- |
+| `await_test.tscn` | `res://await_test.tscn` | `await await_signal(...)` resumes with the signal value and keeps member state; `await_signal_cb` callback runs in a later frame |
+| `property_test.tscn` | `res://property_test.tscn` | indexed `Object.get_indexed/set_indexed` on `array[int]`/`array[Vector2]`, and a `Tween` animating `items:2` |
+| `cross_frame.tscn` | `res://cross_frame.tscn` | **expected to show the limit**: awaiting a signal emitted by `_process` hits the interpreter's 10M-turn guard, then `_process` runs |
+| `net_server.tscn` + `net_client.tscn` | see below | ENet RPC in both directions, vector/quaternion/object arguments |
+| `tool_scene.tscn` | `--editor ... res://tool_scene.tscn --quit-after 120` | `@tool` script runs in the editor (`TOOL: _ready ...`) |
+| `error_scene.tscn` | `--editor ... res://error_scene.tscn --quit-after 120` | a broken `@tool` script is reported as `SCRIPT ERROR: Parse Error: ...` |
+
+Networking test (two processes, the client exits itself after 2 s):
+
+```sh
+bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res://net_server.tscn &
+bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res://net_client.tscn
+# server: take_hit(7), sync_state pos=3,4 rot.w=1 who handle=...
+# server: request_state from peer ... who=...
+# client: state_reply pos=1.5,2.5 rot.w=0.707107 who=...
+# client: done
+```
+
+Editor tests (headless editor; the first run after deleting `.godot/` imports
+the project, a second run opens the scene):
+
+```sh
+bin/godot.linuxbsd.editor.x86_64 --headless --editor --path modules/ijr/test_project res://tool_scene.tscn --quit-after 120
+```
+
+## What the parent Ijr++ repo must provide at build time
+
+- The source files listed above under `src/`, plus their headers; `CPPPATH` is
+  the parent `src/` root, so the module includes them as
+  `"lexer/lexer.hpp"`, `"parser/parser.hpp"`, `"interp/interp.hpp"`, ...
+- An interpreter with the host awaitable hooks (`create_host_awaitable`,
+  `add_host_source`, `HostAwaitable`, `HostValue`, `HostSourceFn`) for `await`.
+- **Exceptions enabled** for these sources: the SCsub removes
+  `-fno-exceptions` (Godot builds with it by default) because Ijr++ reports
+  errors with C++ exceptions. They are caught inside `IjrScript::reload()` and
+  never cross the module boundary.
+- No prebuilt Ijr++ library: the module compiles the sources itself, so a
+  parent-repo update just needs a re-run of `scons`.
+
+## Packaging notes
+
+- The module tree is `modules/ijr/`; see [CORE_CHANGES.md](CORE_CHANGES.md) for
+  the single engine-side patch.
+- Module-local build outputs (`__pycache__/`, `test_project/.godot/`) are
+  ignored by `modules/ijr/.gitignore`.

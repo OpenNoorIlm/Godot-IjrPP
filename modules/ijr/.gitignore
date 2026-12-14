@@ -1,0 +1,4 @@
+# Module-local build/output artifacts.
+__pycache__/
+*.py[co]
+test_project/.godot/
