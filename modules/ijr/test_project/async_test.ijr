@@ -1,0 +1,45 @@
+` @extends Node
+` Async calling convention: call_async() starts a method that may await and
+` delivers its return value to a callback in a later frame, so the caller is
+` never blocked.
+
+class AsyncTest:
+    Public int frames = 0
+    Public int results = 0
+    Public int total = 0
+
+    Public func slow_value(child: self, int(base)) -> int:
+        printl("slow_value(" + str(base) + "): start")
+        await ijr::after(2, null)
+        printl("slow_value(" + str(base) + "): done")
+        return base * 2 + 1
+
+    Public func slow_pos(child: self) -> Vector2:
+        await ijr::after(3, null)
+        return vec2("(4.5, 6.5)")
+
+    Public func _ready(child: self) -> nothing:
+        printl("async: _ready starts, does not block")
+        ` Ijr-facing form.
+        call_async("slow_value", "on_value", str(10))
+        ` Engine-facing form: node.call_async(method, callback_name, args...).
+        engine_call_on2(owner_id(), "call_async", "slow_pos", "on_pos")
+        printl("async: call_async returned, _ready continues")
+
+    Public func on_value(child: self, int(value)) -> nothing:
+        self.results = self.results + 1
+        self.total = self.total + value
+        printl("async: on_value(" + str(value) + ") at frame " + str(self.frames))
+
+    Public func on_pos(child: self, Vector2(pos)) -> nothing:
+        self.results = self.results + 1
+        printl("async: on_pos(" + str(pos.x) + ", " + str(pos.y) + ") at frame " + str(self.frames))
+
+    Public func _process(child: self, float(delta)) -> nothing:
+        self.frames = self.frames + 1
+        if (self.results >= 2):
+            printl("async: PASS both results received, total=" + str(self.total))
+            engine_call_on(engine_call("get_tree"), "quit")
+        if (self.frames >= 40):
+            printl("async: FAIL timeout")
+            engine_call_on(engine_call("get_tree"), "quit")

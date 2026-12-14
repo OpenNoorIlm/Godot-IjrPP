@@ -74,6 +74,7 @@ frames.
 | `await_test.tscn` | `res://await_test.tscn` | `await await_signal(...)` resumes with the signal value and keeps member state; `await_signal_cb` callback runs in a later frame |
 | `property_test.tscn` | `res://property_test.tscn` | indexed `Object.get_indexed/set_indexed` on `array[int]`/`array[Vector2]`, and a `Tween` animating `items:2` |
 | `reload_test.tscn` | `res://reload_test.tscn` | hot reload: method body change, field added/removed, state kept, a parse error that keeps the last good program, then a fix |
+| `async_test.tscn` | `res://async_test.tscn` | async calling convention: `call_async(method, callback, args...)` (and engine-side `node.call_async`) delivers an awaiting method's int/Vector2 return value to a callback in a later frame (`async: PASS both results received`) |
 | `cross_frame.tscn` | `res://cross_frame.tscn` | cross-frame `await <signal>`: `_ready` suspends, the main loop continues, the node's own `_process` emits the awaited signal in a later frame (a nested cooperative run), and the per-frame pump resumes it (`cross: PASS resumed with 2`). |
 | `net_server.tscn` + `net_client.tscn` | see below | ENet RPC in both directions, vector/quaternion/object arguments |
 | `tool_scene.tscn` | `--editor ... res://tool_scene.tscn --quit-after 120` | `@tool` script runs in the editor (`TOOL: _ready ...`) |
@@ -127,16 +128,21 @@ IJR_EDITOR_SELFTEST=1 bin/godot.linuxbsd.editor.x86_64 --headless --path modules
 Checked against Ijr++ `cc3fea0` (multi-run await API) and Godot `f2547cfeea`:
 
 - Passing: the main test project, `await_test`, `property_test`,
-  `reload_test`, `cross_frame` (cross-frame await resumes from a later frame,
-  emitted by the awaiting node's own `_process`), the ENet pair, the editor
-  `@tool` / error-reporting scenes, and the editor language self-test
-  (`IJR_EDITOR_SELFTEST=1`).
+  `reload_test`, `async_test`, `cross_frame` (cross-frame await resumes from a
+  later frame, emitted by the awaiting node's own `_process`), the ENet pair,
+  the editor `@tool` / error-reporting scenes, and the editor language
+  self-test (`IJR_EDITOR_SELFTEST=1`).
 - Cooperative await uses one `CoopRun` per script call (several can be live and
   interleaved), with a per-run `__ijr_await` binding via
   `CoopRun::bindAwaitable`. Nested script calls work; a blocking `run()` is only
   used when no cooperative run is live.
-- A value returned by a call that suspends is lost to its synchronous caller
-  (void engine callbacks such as `_ready`/`_process` are the natural case).
+- Async calling convention: `call_async(method, callback, args...)` (Ijr) and
+  `node.call_async(method, callback, args...)` (engine code, `callback` a
+  Callable or Ijr function name) start a possibly-awaiting method and deliver
+  its return value to the callback when the run completes. A plain synchronous
+  call that suspends still returns null to its caller.
+- Debugger surface: not in the parent yet (checked at `cc3fea0`), so locals and
+  eval-in-frame stay empty; the bridge's stack/member debug hooks are as before.
 - Hot reload: a successful reload swaps the program and keeps field state; a
   field added later gets its type's zero value (the initializer is not
   re-run); a failed reload reports the error and preserves the last good

@@ -513,6 +513,8 @@ struct IjrCoopCall {
 
 	Ijr::CoopRun run;
 	Ijr::FuncDecl *dispatch = nullptr;
+	Ijr::FuncDecl *function_decl = nullptr; // return type, for the async callback
+	Variant async_callback;                // Callable or Ijr function name, if any
 	uint64_t debug_token = 0;
 	std::shared_ptr<PendingSignal> pending = std::make_shared<PendingSignal>();
 	IjrHostInputBuffer input;
@@ -662,6 +664,15 @@ func emit_later(target: str, signal_name: str, int(delay_ms), value: int) -> not
 
 func await_signal_cb(target: str, signal_name: str, callback: str) -> nothing:
     __ijr_host("await_signal_cb", __ijr_fields([target, signal_name, callback]))
+
+` Async calling convention: run `method` (which may await) and call the Ijr
+` function `callback` with its return value when it completes - in a later
+` frame if the method suspends. Extra values are the method's arguments.
+func call_async(method: str, callback: str, values: str...) -> nothing:
+    all := [method, callback]
+    for (int i = 0; i < values.size(); i++):
+        all.push_back(str(values[i]))
+    __ijr_host("call_async", __ijr_fields(all))
 
 func reload_script() -> nothing:
     __ijr_host("reload", "")
@@ -1579,6 +1590,9 @@ bool IjrInterpreterBridge::_step_coop(const std::shared_ptr<IjrCoopCall> &p_call
 	return false;
 }
 
+// Defined with the value marshalling below; used by a finished async run.
+static Variant _decode_return(const std::string &p_payload, const Ijr::TypeNode &p_type);
+
 void IjrInterpreterBridge::_finish_coop(const std::shared_ptr<IjrCoopCall> &p_call) {
 	if (!p_call || p_call->finished) {
 		return;
@@ -1598,6 +1612,15 @@ void IjrInterpreterBridge::_finish_coop(const std::shared_ptr<IjrCoopCall> &p_ca
 	}
 	if (!run_error.empty()) {
 		_report_errors(_gs(run_error));
+	}
+	// Async calling convention: deliver the return value (or null on failure)
+	// to the Callable / Ijr function the caller gave.
+	if (p_call->async_callback.get_type() != Variant::NIL) {
+		Variant value;
+		if (run_error.empty() && p_call->returned && p_call->function_decl) {
+			value = _decode_return(p_call->result, p_call->function_decl->ret);
+		}
+		_invoke_async_callback(p_call->async_callback, value);
 	}
 }
 
@@ -1941,6 +1964,44 @@ std::string IjrInterpreterBridge::_handle_host_op(const std::string &p_op, const
 		}
 		return "";
 	}
+	if (p_op == "call_async") {
+		// Start an awaiting method and deliver its return value to an Ijr
+		// function when it completes (the async calling convention).
+		if (fields.size() < 2) {
+			return "";
+		}
+		const StringName method = _gs(fields[0]);
+		const StringName callback = _gs(fields[1]);
+
+		// Arguments are converted to the method's declared types.
+		Vector<Variant::Type> param_types;
+		HashMap<StringName, Function>::Iterator function = functions.find(method);
+		if (function) {
+			for (const Ijr::ParamNode &param : function->value.decl->params) {
+				if (param.kind == Ijr::ParamKind::Self) {
+					continue;
+				}
+				param_types.push_back(_ijr_param_type(param.type));
+			}
+		}
+		std::vector<Variant> values;
+		values.reserve(fields.size() - 2);
+		for (size_t i = 2; i < fields.size(); i++) {
+			const Variant::Type type = (int)(i - 2) < param_types.size() ? param_types[i - 2] : Variant::NIL;
+			values.push_back(_text_to_variant(_gs(fields[i]), type));
+		}
+		std::vector<const Variant *> argptrs;
+		argptrs.reserve(values.size());
+		for (const Variant &value : values) {
+			argptrs.push_back(&value);
+		}
+		Callable::CallError error;
+		_call_impl(method, argptrs.empty() ? nullptr : argptrs.data(), (int)argptrs.size(), Variant(callback), error);
+		if (error.error != Callable::CallError::CALL_OK) {
+			ERR_PRINT(vformat("Ijr: call_async('%s') failed.", method));
+		}
+		return "";
+	}
 	if (p_op == "emit_later") {
 		// Test helper: the host source emits the signal after a delay. (The
 		// Godot main loop cannot advance while the interpreter blocks.)
@@ -2125,6 +2186,87 @@ static Variant _decode_return(const std::string &p_payload, const Ijr::TypeNode 
 }
 
 Variant IjrInterpreterBridge::call(const StringName &p_method, const Variant **p_args, int p_argcount, Callable::CallError &r_error) {
+	// Engine-facing async convention: call_async(method, callback, args...).
+	// `callback` is a Callable or an Ijr function name; it receives the
+	// method's return value when the (possibly suspended) run completes.
+	if (p_method == StringName("call_async")) {
+		r_error.error = Callable::CallError::CALL_OK;
+		if (p_argcount < 2) {
+			r_error.error = Callable::CallError::CALL_ERROR_TOO_FEW_ARGUMENTS;
+			r_error.expected = 2;
+			return Variant();
+		}
+		const StringName method = *p_args[0];
+		const Variant callback = *p_args[1];
+		return _call_impl(method, p_args + 2, p_argcount - 2, callback, r_error);
+	}
+	return _call_impl(p_method, p_args, p_argcount, Variant(), r_error);
+}
+
+std::shared_ptr<IjrCoopCall> IjrInterpreterBridge::_create_coop_call(const StringName &p_method, const Function &p_function, Ijr::FuncDecl *p_dispatch, const Variant **p_args, int p_argcount, const Variant &p_callback) {
+	const std::shared_ptr<IjrCoopCall> call = std::make_shared<IjrCoopCall>();
+	call->dispatch = p_dispatch;
+	call->function_decl = p_function.decl;
+	call->async_callback = p_callback;
+	call->debug_token = _next_debug_token();
+
+	call->output.print_handler = [](const std::string &p_text) {
+		print_line(_gs(p_text));
+	};
+	call->output.host_handler = [this, call](const std::string &p_op, const std::string &p_payload) {
+		call->input.push_line(_ss(_encode_bytes(_gs(_handle_host_op(p_op, p_payload)))));
+	};
+	call->output.return_handler = [call](const std::string &p_payload) {
+		call->returned = true;
+		call->result = p_payload;
+	};
+	if (p_args) {
+		// Only the arguments the dispatch reads: leftover lines would be
+		// consumed by a later inputl() (e.g. an engine call answer).
+		const int consumed = _consumed_arg_count(*p_function.decl, p_argcount);
+		for (int i = 0; i < consumed; i++) {
+			call->input.push_line(_ss(_encode_bytes(_variant_to_text(*p_args[i]))));
+		}
+	}
+
+	// The dispatch must be in the program before the run indexes it.
+	_install_dispatch(p_dispatch);
+
+	IjrDebugFrame debug_frame;
+	debug_frame.function = String(p_method);
+	debug_frame.source = p_function.source_path;
+	debug_frame.line = p_function.line;
+	debug_frame.class_name = p_function.class_name;
+	debug_frame.owner = owner;
+	debug_frame.token = call->debug_token;
+	_debug_stack().push_back(debug_frame);
+
+	const std::vector<std::string> argv = {
+		_ss(String::num_uint64((uint64_t)owner->get_instance_id())),
+	};
+	call->run = interpreter->runCooperative(*program, argv);
+	coop_calls.push_back(call);
+	return call;
+}
+
+void IjrInterpreterBridge::_invoke_async_callback(const Variant &p_callback, const Variant &p_value) {
+	Variant value = p_value;
+	const Variant *args[1] = { &value };
+	Callable::CallError error;
+	if (p_callback.get_type() == Variant::CALLABLE) {
+		const Callable callback = p_callback;
+		if (callback.is_valid()) {
+			Variant return_value;
+			callback.callp(args, 1, return_value, error);
+		}
+	} else if (p_callback.get_type() == Variant::STRING || p_callback.get_type() == Variant::STRING_NAME) {
+		if (owner) {
+			owner->callp(StringName(p_callback), args, 1, error);
+		}
+	}
+}
+
+Variant IjrInterpreterBridge::_call_impl(const StringName &p_method, const Variant **p_args, int p_argcount, const Variant &p_callback, Callable::CallError &r_error) {
 	r_error.error = Callable::CallError::CALL_OK;
 	if (!owner || !program) {
 		r_error.error = Callable::CallError::CALL_ERROR_INSTANCE_IS_NULL;
@@ -2155,52 +2297,13 @@ Variant IjrInterpreterBridge::call(const StringName &p_method, const Variant **p
 		return Variant();
 	}
 
-	const std::vector<std::string> argv = {
-		_ss(String::num_uint64((uint64_t)owner->get_instance_id())),
-	};
 	const bool has_tree = _can_cooperate(function);
 	const bool coops_live = !coop_calls.empty();
 
 	// Cooperative runs: the await may span frames. Any call made while a run is
 	// live must also be a run - a blocking run() closes every live run.
 	if (coops_live || has_tree) {
-		const std::shared_ptr<IjrCoopCall> call = std::make_shared<IjrCoopCall>();
-		call->dispatch = dispatch;
-		call->debug_token = _next_debug_token();
-
-		call->output.print_handler = [](const std::string &p_text) {
-			print_line(_gs(p_text));
-		};
-		call->output.host_handler = [this, call](const std::string &p_op, const std::string &p_payload) {
-			call->input.push_line(_ss(_encode_bytes(_gs(_handle_host_op(p_op, p_payload)))));
-		};
-		call->output.return_handler = [call](const std::string &p_payload) {
-			call->returned = true;
-			call->result = p_payload;
-		};
-		if (p_args) {
-			// Only the arguments the dispatch reads: leftover lines would be
-			// consumed by a later inputl() (e.g. an engine call answer).
-			const int consumed = _consumed_arg_count(*function.decl, p_argcount);
-			for (int i = 0; i < consumed; i++) {
-				call->input.push_line(_ss(_encode_bytes(_variant_to_text(*p_args[i]))));
-			}
-		}
-
-		// The dispatch must be in the program before the run indexes it.
-		_install_dispatch(dispatch);
-
-		IjrDebugFrame debug_frame;
-		debug_frame.function = String(p_method);
-		debug_frame.source = function.source_path;
-		debug_frame.line = function.line;
-		debug_frame.class_name = function.class_name;
-		debug_frame.owner = owner;
-		debug_frame.token = call->debug_token;
-		_debug_stack().push_back(debug_frame);
-
-		call->run = interpreter->runCooperative(*program, argv);
-		coop_calls.push_back(call);
+		const std::shared_ptr<IjrCoopCall> call = _create_coop_call(p_method, function, dispatch, p_args, p_argcount, p_callback);
 		const bool completed = _step_coop(call);
 		if (!completed) {
 			_connect_pump();
@@ -2221,6 +2324,9 @@ Variant IjrInterpreterBridge::call(const StringName &p_method, const Variant **p
 
 	// Blocking run (no cooperative run is live): the interpreter's static-field
 	// storage keeps the script object, so nested calls share state.
+	const std::vector<std::string> argv = {
+		_ss(String::num_uint64((uint64_t)owner->get_instance_id())),
+	};
 	bool returned = false;
 	std::string result;
 
@@ -2267,11 +2373,15 @@ Variant IjrInterpreterBridge::call(const StringName &p_method, const Variant **p
 
 	_report_errors(_gs(interpreter_errors.str()));
 
+	const Variant ret = returned ? _decode_return(result, function.decl->ret) : Variant();
+	if (p_callback.get_type() != Variant::NIL) {
+		_invoke_async_callback(p_callback, ret);
+	}
 	if (!returned) {
 		r_error.error = Callable::CallError::CALL_ERROR_INVALID_ARGUMENT;
 		return Variant();
 	}
-	return _decode_return(result, function.decl->ret);
+	return ret;
 }
 
 String IjrInterpreterBridge::variant_to_text(const Variant &p_value) {

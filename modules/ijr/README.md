@@ -151,6 +151,7 @@ Injected into every script:
 | `await_signal_cb(target, signal, callback)` | one-shot wait that calls an Ijr function when the signal fires |
 | `emit_later(target, signal, delay_ms, value)` | test helper: emit a signal after a delay |
 | `vint/vfloat/vbool/vstr/vnull(value)` | typed value for an engine method's `Variant` parameter |
+| `call_async(method, callback, args...)` | run a method asynchronously; the callback gets its return value when it completes |
 | `vec2(text)` / `vec3(text)` / `color(text)` | parse engine text into a vector object |
 | `engine_vec2(name)` / `engine_vec3(name)` / `engine_color(name)` | typed engine reads |
 
@@ -363,6 +364,13 @@ What works in a Godot script:
   immediately, the Ijr function runs when the signal fires.
 - `emit_later(target, "sig", delay_ms, value)` - test helper that makes the
   host source emit a signal after a delay.
+- `call_async(method, callback, args...)` - the async calling convention: runs
+  `method` (which may await) and calls the Ijr function `callback` with its
+  return value when it completes, in a later frame if it suspended. Engine
+  code can use `node.call_async(method, callback, args...)`, where `callback`
+  is a Callable or an Ijr function name. `async_test.tscn` starts an awaiting
+  `int` method and a `Vector2` method, receives both values in later frames and
+  prints `async: PASS both results received`.
 - **Cross-frame `await`**: the bridge starts a `CoopRun`, returns to the Godot
   main loop when the await is `NotReady`, and a `process_frame` pump polls the
   host source and steps every suspended run until it completes. Nested script
@@ -376,7 +384,8 @@ inside a `SceneTree` (the pump needs `process_frame`). Calls made while a run is
 live also become runs (a blocking `run()` would close them); plain
 synchronous calls keep the fast blocking path when nothing is live. A value
 returned by a call that suspends is lost to its synchronous caller (it gets
-null); void engine callbacks (`_ready`, `_process`, ...) are the natural case.
+null) - use `call_async` when the value matters; void engine callbacks
+(`_ready`, `_process`, ...) are the natural direct case.
 
 Binding scope: each script instance has its own `Ijr::Interpreter` and host
 source, and each run has its own globals and `__ijr_await` binding (released
@@ -421,5 +430,7 @@ the multi-run/scoped-binding API (`CoopRun` handles, `CoopRun::bindAwaitable`,
    state-machine/coroutine lowering, if the compiled backend should await
    without blocking too.
 3. **Suspended-call return values**: a call that suspends cannot give its
-   return value to the synchronous Godot caller (documented, not fixable from
-   the module alone).
+   return value to the synchronous Godot caller. The module provides the
+   `call_async(method, callback, args...)` convention (engine code:
+   `node.call_async(...)`) so callers can opt into a callback; a truly
+   synchronous return would still need a parent-side async calling convention.

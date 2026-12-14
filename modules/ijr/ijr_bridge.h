@@ -141,6 +141,9 @@ private:
 	void _pump_coop();
 	void _connect_pump();
 	void _disconnect_pump();
+	Variant _call_impl(const StringName &p_method, const Variant **p_args, int p_argcount, const Variant &p_callback, Callable::CallError &r_error);
+	std::shared_ptr<IjrCoopCall> _create_coop_call(const StringName &p_method, const Function &p_function, Ijr::FuncDecl *p_dispatch, const Variant **p_args, int p_argcount, const Variant &p_callback);
+	void _invoke_async_callback(const Variant &p_callback, const Variant &p_value);
 	void _report_errors(const String &p_errors);
 	Object *_resolve_handle(const std::string &p_handle) const;
 	Variant _text_to_variant(const String &p_text, Variant::Type p_type) const;
