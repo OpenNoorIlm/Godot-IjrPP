@@ -125,7 +125,7 @@ IJR_EDITOR_SELFTEST=1 bin/godot.linuxbsd.editor.x86_64 --headless --path modules
 
 ## Current status
 
-Checked against Ijr++ `cc3fea0` (multi-run await API) and Godot `f2547cfeea`:
+Checked against Ijr++ `ac8137e` and Godot `f2547cfeea` (see [STATUS.md](STATUS.md)):
 
 - Passing: the main test project, `await_test`, `property_test`,
   `reload_test`, `async_test`, `cross_frame` (cross-frame await resumes from a
@@ -153,6 +153,7 @@ Checked against Ijr++ `cc3fea0` (multi-run await API) and Godot `f2547cfeea`:
 ## Packaging notes
 
 - The module tree is `modules/ijr/`; see [CORE_CHANGES.md](CORE_CHANGES.md) for
-  the single engine-side patch.
+  the single engine-side patch and [STATUS.md](STATUS.md) for the per-feature
+  completion matrix.
 - Module-local build outputs (`__pycache__/`, `test_project/.godot/`) are
   ignored by `modules/ijr/.gitignore`.

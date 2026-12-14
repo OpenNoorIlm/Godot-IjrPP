@@ -1,0 +1,88 @@
+# Ijr++ module for Godot - status
+
+A per-feature verdict for the module in `godot/modules/ijr/`.
+
+Legend:
+
+- **Complete** - implemented and covered by a headless test.
+- **Partial** - works for a documented subset.
+- **Blocked on parent** - needs an API the Ijr++ interpreter does not expose.
+
+Environment: Godot `f2547cfeea` (4.9.dev), Ijr++ `0.9.0` (parent `ac8137e` at the
+time of writing; the await APIs are from `b8962bc`/`cc3fea0`). The only change
+outside `modules/ijr/` is the documented `core/variant/variant_setget.cpp`
+patch in [CORE_CHANGES.md](CORE_CHANGES.md).
+
+## Matrix
+
+| Area | Status | Evidence | Notes |
+| --- | --- | --- | --- |
+| Script loading and validation | **Complete** | `error_scene.tscn`: `SCRIPT ERROR: Parse Error: expected : at line 7 / at: IjrScript::reload (res://broken_tool.ijr:7)` | `.ijr` loads through `ResourceFormatLoaderIjr`; the real Ijr lexer, parser and semantic checker validate it. |
+| Script execution | **Complete** | main project runs with 0 errors/warnings | Generated dispatch entry per (function, argument count), stream protocol, parent interpreter. |
+| Classes, `self`, statics | **Complete** | `player_class.ijr`: `Extra.boost() = 6`, `MODE_IDLE/RUN` enum hint, `self` members | Class fields persist; static fields/constants; `__ijr_self_<Class>()` accessors. |
+| Multi-class files | **Complete** | `player_class.ijr` defines `Player` and `Extra`; `Extra.boost() = 6 bonus=5` | Every class gets its own persistent object. |
+| Property hints and typed members | **Complete** | `property list around speed`, `items range hint: 2/1:0,50`, `mode enum hint: IDLE,RUN`, `pos member: x=3 y=4` | `@export_*` directives, `array[T]`, enum-from-constants, object/vector members. |
+| Property getters/setters | **Complete** | `_get extra before set: '0'` / `after set: '7'`, `dynamic_hp value: 8` | `_get`/`_set` fallbacks and `_get_property_list()` extra properties. |
+| Indexed array properties (Tween/animation) | **Complete** | `property_test.tscn`: `get items:1 -> 20`, `tween done items=[10, 55, 99] frames=29` | Needs the core `Variant::get_named/set_named` Array fallback; `array[int]` and `array[Vector2]` tested. |
+| Signals | **Complete** | `signal ticked(3) received`, `awaited ticked(3) resumed` | Signal fields are real Godot signals; `emit`, `connect`, `await_signal`. |
+| RPC - outbound, typed args | **Complete** | ENet pair: `server sync_state pos=3,4 rot.w=1 who handle=...` | `@rpc` config dictionary matches GDScript; Vector2/Quaternion/object arguments converted to declared types. |
+| RPC - return direction (reply) | **Complete** | ENet pair: `client state_reply pos=1.5,2.5 rot.w=0.707107 who=...` | Godot RPCs have no native return value, so the reply is a second RPC to the caller's peer id. |
+| Await - signal within a turn | **Complete** | `await_test.tscn`: `await A: resumed value=7` | `await await_signal(...)`; the host source completes the run-bound awaitable. |
+| Await - cross-frame cooperative | **Complete** | `cross_frame.tscn`: `cross: PASS resumed with 2` | `CoopRun` + `process_frame` pump; the awaiting node can be re-entered (its own `_process` emits the signal). |
+| Await - async calling convention | **Complete** | `async_test.tscn`: `async: on_value(21) at frame 0`, `on_pos(4.5, 6.5)`, `PASS both results received, total=21` | `call_async(method, callback, args...)` from Ijr; `node.call_async(...)` from engine code (Callable or Ijr callback name). |
+| Await - synchronous return of a suspended call | **Partial** | `call_async` covers the value delivery | A direct call that suspends still returns null to its synchronous caller; a real fix needs a parent-side async calling convention. |
+| Hot reload | **Complete** | `reload_test.tscn`: body `v1->v2->v3`, parse error then fix | State persists; changed bodies apply; new fields get zero values; a failed reload keeps the last good program, methods and properties. |
+| Editor - `@tool` execution | **Complete** | headless editor: `TOOL: _ready in the editor`, `TOOL: _process tick 1/2` | `can_instantiate()` honours `@tool` like GDScript; non-tool scripts stay placeholders. |
+| Editor - error reporting | **Complete** | `error_scene.tscn` parse error above | Parse errors use `ERR_HANDLER_SCRIPT`, runtime errors `ERR_PRINT`; both reach the editor error handler/debugger. |
+| Editor - completion and call hints | **Complete** | `IJR_EDITOR_SELFTEST=1`: `member completion offers 'speed'`, `global completion offers 'engine_call'`, `call hint for engine_call_on` | `IjrEditorLanguage::complete_code`; the headless editor has no completion UI, so a self-test drives it. |
+| Editor - documentation (global scope) | **Complete** | `get_public_functions` returns the builtins + prelude helpers; annotations `@Risk`, `@inline`, ... | Fed by the shared `ijr_public_functions()` scan so docs cannot drift. |
+| Editor - validation and outline | **Complete** | self-test: `validate: valid code, outline has move`, `validate: parse error with a line`, `find_function('move')` | `EditorLanguage::validate`/`find_function` use the same front end. |
+| Debugger - stack and members | **Complete** | `debug stack: on_ticked (...:178) / _process (...:151)`, `debug members ... ticks = 2 speed = 12` | Dispatch stack (count/function/source/line/class/owner), members of the current frame's class, `get_member_line`, stack-level instance/current stack info, global constants. |
+| Debugger - locals, eval-in-frame, breakpoints/pause | **Blocked on parent** | parent `src/interp/interp.hpp` (`ac8137e`) has no locals/eval/pause hook | `Env` is private and there is no line hook to pause/resume; `debug_get_stack_level_locals` stays empty. |
+| Variant - scalar primitives | **Complete** | `int result: 42`, `float result: 3.14159`, `bool result: true`, `str result: ...` | int, float, bool, str, null cross directly. |
+| Variant - vector-like values | **Complete** | `pos member: x=3 y=4`, `quat: x=0 w=0.707107`, `plane: normal.y=1 d=5` | Vec2, Vec3, Color, Rect2, Transform2D/3D, AABB, Quaternion, Basis, Plane, Projection have Ijr object representations. |
+| Variant - objects | **Complete** | `target member text: 27179091442`, `_resolve_handle` | Objects cross as instance-id handles (script instances, engine objects). |
+| Variant - arrays | **Complete** | `array items from Godot: [7, 8]`, indexed test | `array[T]` members, element conversion through `T`, indexed access. |
+| Variant - other builtin types | **Partial** | `other built-in Variant types ... still cross as text` (README) | Dictionary, packed arrays, Callable, RID, NodePath, etc. have no dedicated Ijr representation; they cross as text/handles. |
+| Variant-typed engine arguments | **Partial** | `vint/vfloat/vbool/vstr/vnull` helpers | An untyped `Variant` parameter otherwise receives the text form. |
+| Build integration | **Complete** | `scons platform=linuxbsd target=editor -j12` | Auto-discovered via `config.py`; SCsub compiles the parent front end; external objects redirected to `bin/obj/external`. |
+
+## Reproducing the evidence
+
+```sh
+cd godot
+scons platform=linuxbsd target=editor -j12
+bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project              # main
+bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res://await_test.tscn
+bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res://property_test.tscn
+bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res://cross_frame.tscn
+bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res://reload_test.tscn
+bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res://async_test.tscn
+bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res://net_server.tscn &
+bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res://net_client.tscn
+bin/godot.linuxbsd.editor.x86_64 --headless --editor --path modules/ijr/test_project res://tool_scene.tscn --quit-after 120
+bin/godot.linuxbsd.editor.x86_64 --headless --editor --path modules/ijr/test_project res://error_scene.tscn --quit-after 120
+IJR_EDITOR_SELFTEST=1 bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project --quit-after 2
+```
+
+All of these pass as of this writing. See [BUILD.md](BUILD.md) for the setup
+and [README.md](README.md) for the feature documentation.
+
+## Blocked on the parent Ijr++ repo
+
+1. **Debugger surface** - per-frame locals (the `Env` chain), eval-in-frame,
+   and a line/call hook that can pause and resume, for breakpoints and the
+   locals panel.
+2. **Synchronous return of a suspended call** - an async calling convention
+   (the module's `call_async` covers the practical case).
+3. **Non-blocking compiled-backend `await`** - stage 1 in the parent's
+   `docs/await_design.md`; the interpreter is already non-blocking.
+
+## Module-side caveats
+
+- Ijr values have value semantics; `x := self` and explicit pointers alias the
+  script object.
+- A `Callable` cannot be expressed as an Ijr value, so `call_async` callbacks
+  from Ijr are function names; engine callers can pass a real `Callable`.
+- Completion/lookup are verified through the self-test because the headless
+  editor has no completion UI.

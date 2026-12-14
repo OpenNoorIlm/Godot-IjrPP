@@ -101,7 +101,7 @@ class Player:
         ` Host awaitable: the signal fires from a worker thread while the
         ` interpreter blocks, the host source completes the awaitable.
         await_signal(owner_id(), "woke")
-        emit_later(owner_id(), "woke", 20, 99)
+        emit_later(owner_id(), "woke", 0, 99)
         printl("await: before")
         value := await __ijr_await
         printl("await: resumed with " + str(value))
@@ -156,7 +156,7 @@ class Player:
         if (self.ticks == 1):
             printl("reloading script, state is ticks=" + str(self.ticks) + " speed=" + str(self.speed))
             reload_script()
-        if (self.ticks >= 2):
+        if (self.ticks >= 5):
             printl("after reload: ticks=" + str(self.ticks) + " speed=" + str(self.speed))
             engine_call_on(engine_call("get_tree"), "quit")
 

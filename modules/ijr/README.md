@@ -1,6 +1,8 @@
 # Ijr++ script module for Godot
 
 Runs [Ijr++](../../../README.md) code as a Godot script language.
+See [STATUS.md](STATUS.md) for the per-feature completion matrix and what is
+blocked on the parent repo.
 
 - `.ijr` files load as `IjrScript` resources (lexer + parser + semantic check
   from the Ijr++ checkout at `../../src`); the parsed AST is kept.

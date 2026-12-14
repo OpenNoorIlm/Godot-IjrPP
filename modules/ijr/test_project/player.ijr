@@ -16,7 +16,7 @@ func _process(float(delta)) -> nothing:
     ticks := int(engine_call1("get_meta", "ticks")) + 1
     engine_call2("set_meta", "ticks", str(ticks))
     printl("process tick " + str(ticks) + " on " + engine_name() + ", delta=" + str(delta))
-    if (ticks >= 2):
+    if (ticks >= 5):
         engine_call_on(engine_call("get_tree"), "quit")
 
 func get_answer() -> int:
