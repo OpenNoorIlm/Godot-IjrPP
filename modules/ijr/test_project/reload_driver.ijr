@@ -1,0 +1,36 @@
+` @extends Node
+` Hot reload robustness driver: rewrites the Target's script source and
+` reloads it, covering a method body change, a field added, a parse error,
+` a fix, and a field removed.
+
+class ReloadDriver:
+    Public int frames = 0
+
+    Public func _process(child: self, float(delta)) -> nothing:
+        self.frames = self.frames + 1
+        target := engine_call1("get_node", "Target")
+        printl("driver frame " + str(self.frames) + ": report=" + engine_call_on(target, "report") + " | note=" + engine_get_on(target, "note") + " counter=" + engine_get_on(target, "counter") + " extra=" + engine_get_on(target, "extra"))
+
+        if (self.frames == 1):
+            v2 := "` @extends Node\nclass ReloadTarget:\n    Public int counter = 5\n    Public str note = \"v2\"\n    Public int extra = 42\n    Public func report(child: self) -> str:\n        return \"v2 body counter=\" + str(self.counter) + \" extra=\" + str(self.extra)\n"
+            printl("reload 1: body changed, note default changed, field extra added")
+            set_script_source(target, v2)
+            reload_script_on(target)
+            printl("  after reload 1: report=" + engine_call_on(target, "report") + " | note=" + engine_get_on(target, "note") + " extra=" + engine_get_on(target, "extra"))
+
+        if (self.frames == 2):
+            broken := "` @extends Node\nclass ReloadTarget:\n    Public int counter = 5\n    Public func report(child: self) -> str\n        return \"broken\"\n"
+            printl("reload 2: introduce a parse error")
+            set_script_source(target, broken)
+            reload_script_on(target)
+            printl("  after reload 2 (old program still runs): report=" + engine_call_on(target, "report"))
+
+        if (self.frames == 3):
+            v3 := "` @extends Node\nclass ReloadTarget:\n    Public int counter = 5\n    Public str note = \"v3\"\n    Public func report(child: self) -> str:\n        return \"v3 body counter=\" + str(self.counter)\n"
+            printl("reload 3: fixed, field extra removed")
+            set_script_source(target, v3)
+            reload_script_on(target)
+            printl("  after reload 3: report=" + engine_call_on(target, "report") + " | note=" + engine_get_on(target, "note") + " extra=" + engine_get_on(target, "extra"))
+
+        if (self.frames >= 4):
+            engine_call_on(engine_call("get_tree"), "quit")

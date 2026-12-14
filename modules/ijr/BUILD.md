@@ -9,9 +9,9 @@
 - **SCons**, **Python 3** and a C++17 compiler (the usual Godot build
   requirements), plus the platform dependencies of a Godot editor build.
 
-Tested with Godot `f2547cfeea` (4.9.dev) and Ijr++ `0.9.0` (`b8962bc`:
-interpreter with host awaitable hooks and the cooperative driver
-`runCooperative`/`stepAwait`/`resume`).
+Tested with Godot `f2547cfeea` (4.9.dev) and Ijr++ `0.9.0` (the first cooperative driver landed in `b8962bc`, the
+multi-run `CoopRun` API in `cc3fea0`): an interpreter with host awaitable hooks and
+several interleaved cooperative runs.
 
 ## Checkout layout
 
@@ -73,7 +73,8 @@ frames.
 | --- | --- | --- |
 | `await_test.tscn` | `res://await_test.tscn` | `await await_signal(...)` resumes with the signal value and keeps member state; `await_signal_cb` callback runs in a later frame |
 | `property_test.tscn` | `res://property_test.tscn` | indexed `Object.get_indexed/set_indexed` on `array[int]`/`array[Vector2]`, and a `Tween` animating `items:2` |
-| `cross_frame.tscn` | `res://cross_frame.tscn` | cross-frame `await <signal>`: the awaiting script suspends, the main loop continues, and the per-frame pump resumes it (`cross: PASS resumed with 2`). The emitter is a separate node because the awaiting script must not be re-entered while suspended. |
+| `reload_test.tscn` | `res://reload_test.tscn` | hot reload: method body change, field added/removed, state kept, a parse error that keeps the last good program, then a fix |
+| `cross_frame.tscn` | `res://cross_frame.tscn` | cross-frame `await <signal>`: `_ready` suspends, the main loop continues, the node's own `_process` emits the awaited signal in a later frame (a nested cooperative run), and the per-frame pump resumes it (`cross: PASS resumed with 2`). |
 | `net_server.tscn` + `net_client.tscn` | see below | ENet RPC in both directions, vector/quaternion/object arguments |
 | `tool_scene.tscn` | `--editor ... res://tool_scene.tscn --quit-after 120` | `@tool` script runs in the editor (`TOOL: _ready ...`) |
 | `error_scene.tscn` | `--editor ... res://error_scene.tscn --quit-after 120` | a broken `@tool` script is reported as `SCRIPT ERROR: Parse Error: ...` |
@@ -96,15 +97,24 @@ the project, a second run opens the scene):
 bin/godot.linuxbsd.editor.x86_64 --headless --editor --path modules/ijr/test_project res://tool_scene.tscn --quit-after 120
 ```
 
+Editor language self-test (completion, lookup, outline, diagnostics; the
+headless editor has no completion UI):
+
+```sh
+IJR_EDITOR_SELFTEST=1 bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project --quit-after 2
+# prints "IJR EDITOR SELFTEST: PASS"
+```
+
 ## What the parent Ijr++ repo must provide at build time
 
 - The source files listed above under `src/`, plus their headers; `CPPPATH` is
   the parent `src/` root, so the module includes them as
   `"lexer/lexer.hpp"`, `"parser/parser.hpp"`, `"interp/interp.hpp"`, ...
 - An interpreter with the host awaitable hooks (`create_host_awaitable`,
-  `add_host_source`, `HostAwaitable`, `HostValue`, `HostSourceFn`) and the
-  cooperative driver (`runCooperative`, `stepAwait`, `resume`, `AwaitStep`,
-  `exitCode`, `errorMessage`) for `await`.
+  `release_host_awaitable`, `add_host_source`, `HostAwaitable`, `HostValue`,
+  `HostSourceFn`) and the multi-run cooperative driver (`CoopRun`,
+  `runCooperative`, `bindAwaitable`, `step`, `resume`, `AwaitStep`,
+  `exitCode`, `errorMessage`, `close`) for `await`.
 - **Exceptions enabled** for these sources: the SCsub removes
   `-fno-exceptions` (Godot builds with it by default) because Ijr++ reports
   errors with C++ exceptions. They are caught inside `IjrScript::reload()` and
@@ -114,19 +124,25 @@ bin/godot.linuxbsd.editor.x86_64 --headless --editor --path modules/ijr/test_pro
 
 ## Current status
 
-Checked against Ijr++ `b8962bc` and Godot `f2547cfeea`:
+Checked against Ijr++ `cc3fea0` (multi-run await API) and Godot `f2547cfeea`:
 
 - Passing: the main test project, `await_test`, `property_test`,
-  `cross_frame` (cross-frame await resumes from a later frame), the ENet pair,
-  and the editor `@tool` / error-reporting scenes.
-- Cooperative await is used only when the call cannot be re-entered: a
-  void-returning function containing `await`, on a `Node` inside a tree, in a
-  script with no other engine entry points (`_process`, `_get`, ...). The
-  parent driver has one run slot per interpreter, so nested calls during a
-  pending await are deferred and other scripts keep the blocking driver.
-- Binding scope: one `Ijr::Interpreter`, `HostAwaitRuntime` and host source per
-  script instance; within one instance the global `__ijr_await` binding is
-  shared by nested async runs (no per-run binding API).
+  `reload_test`, `cross_frame` (cross-frame await resumes from a later frame,
+  emitted by the awaiting node's own `_process`), the ENet pair, the editor
+  `@tool` / error-reporting scenes, and the editor language self-test
+  (`IJR_EDITOR_SELFTEST=1`).
+- Cooperative await uses one `CoopRun` per script call (several can be live and
+  interleaved), with a per-run `__ijr_await` binding via
+  `CoopRun::bindAwaitable`. Nested script calls work; a blocking `run()` is only
+  used when no cooperative run is live.
+- A value returned by a call that suspends is lost to its synchronous caller
+  (void engine callbacks such as `_ready`/`_process` are the natural case).
+- Hot reload: a successful reload swaps the program and keeps field state; a
+  field added later gets its type's zero value (the initializer is not
+  re-run); a failed reload reports the error and preserves the last good
+  program, methods and properties.
+- Editor language: completion (keywords, builtins, prelude helpers, script
+  symbols), call hints, symbol lookup, function outline and diagnostics.
 
 ## Packaging notes
 

@@ -142,6 +142,8 @@ Injected into every script:
 | `engine_connect(signal, callback)` | connect an owner signal to a script method |
 | `engine_print(text)` | print through Godot |
 | `reload_script()` | hot reload this script (dev helper) |
+| `reload_script_on(target)` | hot reload another object's script (dev helper) |
+| `set_script_source(target, text)` | replace a script's source before reloading it (dev helper) |
 | `debug_stack() -> str` | current Ijr call stack (function, file:line) |
 | `debug_members() -> str` | members of the current frame's script class |
 | `rpc(name, args...)` / `rpc_id(peer, name, args...)` | multiplayer RPC (see `@rpc`) |
@@ -205,19 +207,65 @@ bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project
 # individual scenes
 bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res://await_test.tscn
 bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res://property_test.tscn
-bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res://cross_frame.tscn   # expected to show the blocking limit
+bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res://reload_test.tscn
+bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res://cross_frame.tscn   # cross-frame await
 bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res://net_server.tscn &
 bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res://net_client.tscn
 
 # editor integration (@tool execution, script error reporting)
 bin/godot.linuxbsd.editor.x86_64 --headless --editor --path modules/ijr/test_project res://tool_scene.tscn --quit-after 120
 bin/godot.linuxbsd.editor.x86_64 --headless --editor --path modules/ijr/test_project res://error_scene.tscn --quit-after 120
+
+# editor language self-test (completion, lookup, outline, diagnostics)
+IJR_EDITOR_SELFTEST=1 bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project --quit-after 2
 ```
 
 The test project attaches free-function and class-based scripts to nodes,
 prints from `_ready`/`_process`, calls engine methods and properties, uses
 signals, `_get`/`_set`, export hints, hot reload, `await`, indexed array
 properties/Tween, RPC over ENet and `@tool` editor execution.
+
+## Hot reload
+
+`IjrScript::reload()` swaps in a freshly parsed program while live instances
+keep their script object, so fields persist. The editor re-parses on file
+changes, and scripts can trigger it with `reload_script()` (this file) or
+`reload_script_on(target)` (another object, a dev helper).
+
+`reload_test.tscn` covers, across frames:
+
+- a changed method body - takes effect on the next call,
+- an added field - appears with its type's zero value (the declared initializer
+  is not re-run on the existing object),
+- existing state - kept (`counter` stays 5, `note` keeps its old value),
+- a parse error - reported through the script error handler, the last good
+  program keeps running and the property/method list is preserved (a failed
+  reload no longer wipes it),
+- a fix - reloads again, and a removed field disappears from the property list.
+
+## Editor language features
+
+`IjrEditorLanguage` (`ijr_editor_language.cpp`) implements the
+`EditorLanguage` API for Ijr scripts:
+
+- **Completion** (`complete_code`): keywords, interpreter builtins, the
+  module prelude helpers (`engine_call`, `vec2`, `await_signal`, ...), and the
+  classes, functions, fields and signals declared in the current buffer;
+  after `.` it offers the script's members and methods. A call hint shows the
+  signature of the enclosing call.
+- **Lookup** (`lookup_code`): resolves the symbol under the cursor to a script
+  class, method, property or signal (with the declaration line), or to a
+  prelude/builtin helper (`@Ijr`), for Ctrl+click and docs.
+- **Outline** (`validate`): the function list, plus parse/semantic errors with
+  their line; `find_function` locates a function for the connections dialog.
+- `IjrLanguage::get_public_functions/constants/annotations` feed the global
+  scope docs: the builtins and prelude helpers, core constants, and the
+  documented annotations (`@Risk`, `@inline`, ...).
+
+The headless editor cannot drive the completion UI, so
+`ijr_editor_language_selftest()` (enabled with `IJR_EDITOR_SELFTEST=1`) checks
+completion, the call hint, lookup, the outline and diagnostics and prints
+`IJR EDITOR SELFTEST: PASS`.
 
 ## RPC
 
@@ -292,55 +340,47 @@ hook that can pause and resume execution.
 
 ## `await`
 
-The Ijr++ interpreter implements `await` with stackful fibers, and since
-`b8962bc` it also has a cooperative (host-driven) driver: `runCooperative(prog)`
-starts `main` on a fiber owned by the interpreter and returns at the first
-await, `stepAwait()` polls one host-source turn and resumes if the awaitable is
-ready, `resume()` resumes without polling, and `exitCode()`/`errorMessage()`
-report the result. The host awaitable hooks (`create_host_awaitable`,
-`add_host_source`) are unchanged. The module uses all of this.
+The Ijr++ interpreter implements `await` with stackful fibers and a
+cooperative (host-driven) driver. The current API (the multi-run version) is
+`Interpreter::runCooperative(prog)` -> `CoopRun`: several runs may be live at
+once, each with its own fiber, Ijr globals and awaitable bindings.
+`CoopRun::bindAwaitable(name)` binds an awaitable to that run's global,
+`step()` polls one host-source turn and resumes if the awaitable is ready,
+`resume()` resumes without polling, and `status()`/`exitCode()`/`errorMessage()`
+report the result; `close()` releases the run. The host awaitable hooks
+(`create_host_awaitable`/`release_host_awaitable`, `add_host_source`) remain for
+non-cooperative use. The module uses the CoopRun API.
 
 What works in a Godot script:
 
 - `await ijr::after(ticks, value)` - the interpreter's tick-based timer source.
 - `value := await await_signal(target, "sig")` - `await_signal` connects the
-  Godot signal once through `IjrSignalAwaitable` and returns the host awaitable
-  bound to `__ijr_await`; the signal's resume callback queues its arguments and
-  the host source completes the awaitable. int/float/bool/str arguments come
-  back as the await value.
+  Godot signal once through `IjrSignalAwaitable`, binds a fresh awaitable to
+  the current run's `__ijr_await` and returns it; the signal's resume callback
+  queues its arguments and the host source completes the awaitable.
+  int/float/bool/str arguments come back as the await value.
 - `await_signal_cb(target, "sig", "on_sig")` - callback style: returns
   immediately, the Ijr function runs when the signal fires.
 - `emit_later(target, "sig", delay_ms, value)` - test helper that makes the
   host source emit a signal after a delay.
-- **Cross-frame `await`**: for an eligible call the bridge starts a
-  cooperative run, returns to the Godot main loop when the await is
-  `NotReady`, and a `process_frame` pump polls the host source and calls
-  `stepAwait()` until the run completes. `cross_frame.tscn` prints
-  `cross: PASS resumed with 2` after the awaited signal is emitted in a later
-  frame.
+- **Cross-frame `await`**: the bridge starts a `CoopRun`, returns to the Godot
+  main loop when the await is `NotReady`, and a `process_frame` pump polls the
+  host source and steps every suspended run until it completes. Nested script
+  calls get their own runs, so the awaiting script may itself be re-entered
+  (`_process`, property getters, a signal emitted from its own `_process`).
+  `cross_frame.tscn` prints `cross: PASS resumed with 2` after its own
+  `_process` emits the awaited signal in a later frame.
 
-A call is driven cooperatively only when it is safe:
+A function containing `await` runs as a CoopRun when the owner is a `Node`
+inside a `SceneTree` (the pump needs `process_frame`). Calls made while a run is
+live also become runs (a blocking `run()` would close them); plain
+synchronous calls keep the fast blocking path when nothing is live. A value
+returned by a call that suspends is lost to its synchronous caller (it gets
+null); void engine callbacks (`_ready`, `_process`, ...) are the natural case.
 
-- the function's body contains `await` and it returns nothing (a
-  value-returning call would lose its result when it suspends),
-- the owner is a `Node` inside a `SceneTree` (the pump needs `process_frame`),
-- the script has no other engine entry points Godot could call while the await
-  is pending (`_process`, `_physics_process`, `_input`, `_notification`,
-  `_get`, `_set`, `_get_property_list`, ...). Otherwise the call keeps the
-  blocking driver the module used before.
-
-Why: the parent driver has **one cooperative run slot per `Interpreter`**, so
-re-entering it would abandon the suspended run. While a cooperative run is
-active, nested script calls are deferred (queued, up to 64) and run after it
-finishes; their immediate return value is a default. Scripts with engine
-callbacks therefore stay on the blocking driver.
-
-Binding scope: each script instance has its own `Ijr::Interpreter`, its own
-`HostAwaitRuntime` and its own host source, so instances do not share
-awaitables. Within one instance host awaitables are bound by the global name
-`__ijr_await`; only functions whose body contains `await` bind one, so nested
-synchronous calls (property getters, engine callbacks) do not clobber an outer
-await. Bindings are never removed (no API to scope or release them).
+Binding scope: each script instance has its own `Ijr::Interpreter` and host
+source, and each run has its own globals and `__ijr_await` binding (released
+with the run), so nested runs no longer share one name.
 
 The Godot half of the wiring: `IjrSignalAwaitable` is a one-shot
 `CallableCustom` around a signal whose resume callback completes the
@@ -371,17 +411,15 @@ hooks described in "Debugging".
 
 ## Parent-repo asks that remain
 
-Done: the resumable await driver (`runCooperative`/`stepAwait`/`resume`,
-interpreter-owned fibers, `b8962bc`).
+Done: the resumable await driver (`runCooperative`/`stepAwait`/`resume`), and
+the multi-run/scoped-binding API (`CoopRun` handles, `CoopRun::bindAwaitable`,
+`release_host_awaitable`), which the bridge now uses.
 
-1. **Scoped host awaitable bindings**: bind an awaitable to a run/frame instead
-   of the global name `__ijr_await`, so nested async calls do not share it, and
-   allow releasing a binding.
-2. **Multiple cooperative slots** (or documented re-entrancy rules): today one
-   run slot per `Interpreter` means nested script calls cannot run while an
-   await is pending, so scripts with engine callbacks keep the blocking driver.
-3. **Debugger surface**: per-frame locals (the `Env` chain), eval-in-frame, and
+1. **Debugger surface**: per-frame locals (the `Env` chain), eval-in-frame, and
    a line/call hook that can pause and resume, for breakpoints and locals.
-4. **Non-blocking compiled await** (stage 1 in `docs/await_design.md`): the
+2. **Non-blocking compiled await** (stage 1 in `docs/await_design.md`): the
    state-machine/coroutine lowering, if the compiled backend should await
    without blocking too.
+3. **Suspended-call return values**: a call that suspends cannot give its
+   return value to the synchronous Godot caller (documented, not fixable from
+   the module alone).

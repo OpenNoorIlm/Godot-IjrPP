@@ -36,11 +36,13 @@
 #include "core/core_constants.h"
 #include "core/io/file_access.h"
 #include "core/object/class_db.h"
+#include "core/os/os.h"
 #include "scene/main/multiplayer_api.h"
 #include "scene/main/multiplayer_peer.h"
 
 #ifdef TOOLS_ENABLED
 #include "core/object/editor_language.h"
+#include "ijr_editor_language.h"
 #endif // TOOLS_ENABLED
 
 #include <exception>
@@ -299,7 +301,7 @@ static Error _merge_source(Ijr::Program &p_program, const String &p_source, Hash
 // The parser turns `emit sig(x)` into `sig.emit(x)`, which the interpreter
 // cannot resolve (signal fields have no runtime object). Rewrite the tokens to
 // `__ijr_emit_signal("sig", x)` before parsing so the natural form works.
-static void _rewrite_emit_tokens(std::vector<Token> &r_tokens) {
+void ijr_rewrite_emit_tokens(std::vector<Token> &r_tokens) {
 	std::vector<Token> out;
 	out.reserve(r_tokens.size());
 	for (size_t i = 0; i < r_tokens.size(); i++) {
@@ -586,7 +588,7 @@ void IjrScript::_parse_source() {
 	try {
 		Lexer lexer(source.utf8().get_data());
 		std::vector<Token> tokens = lexer.tokenize();
-		_rewrite_emit_tokens(tokens);
+		ijr_rewrite_emit_tokens(tokens);
 		Parser parser(std::move(tokens));
 		parsed = parser.parse_program();
 
@@ -871,17 +873,48 @@ Error IjrScript::reload(bool p_keep_state) {
 	}
 	reloading = true;
 
+	// Keep the last good script state: a reload that fails to parse must not
+	// wipe the methods and properties of instances still running the old
+	// program (the editor reports the error separately). Godot's HashMap is
+	// move-only, so the state is moved aside and moved back on failure.
+	const bool was_valid = valid;
+	HashMap<StringName, MethodInfo> old_methods = std::move(methods);
+	HashMap<StringName, int> old_method_lines = std::move(method_lines);
+	HashMap<StringName, FunctionInfo> old_functions = std::move(functions);
+	Vector<MemberInfo> old_members = std::move(members);
+	Vector<MethodInfo> old_signal_infos = std::move(signal_infos);
+	HashMap<StringName, Variant> old_member_defaults = std::move(member_defaults);
+	HashMap<StringName, int> old_member_lines = std::move(member_lines);
+	const Dictionary old_rpc_config = rpc_config;
+	const StringName old_script_class_name = script_class_name;
+	const StringName old_base_type = base_type;
+	const bool old_tool_mode = tool_mode;
+
 	valid = false;
 	last_error = String();
 	_scan_directives();
 	_parse_source();
+	const bool parsed_ok = valid;
 
 	IjrLanguage *language = IjrLanguage::get_singleton();
 	if (language) {
 		language->set_last_error(last_error);
 	}
 
-	if (!valid) {
+	if (!parsed_ok) {
+		valid = was_valid;
+		methods = std::move(old_methods);
+		method_lines = std::move(old_method_lines);
+		functions = std::move(old_functions);
+		members = std::move(old_members);
+		signal_infos = std::move(old_signal_infos);
+		member_defaults = std::move(old_member_defaults);
+		member_lines = std::move(old_member_lines);
+		rpc_config = old_rpc_config;
+		script_class_name = old_script_class_name;
+		base_type = old_base_type;
+		tool_mode = old_tool_mode;
+
 		int line = 1;
 		const int line_pos = last_error.rfind(" at line ");
 		if (line_pos >= 0) {
@@ -893,7 +926,7 @@ Error IjrScript::reload(bool p_keep_state) {
 		_err_print_error("IjrScript::reload", path.utf8().get_data(), 1, last_error.utf8().get_data(), false, ERR_HANDLER_SCRIPT);
 	}
 
-	if (valid) {
+	if (parsed_ok) {
 		// Hot reload: live instances switch to the new program. Their script
 		// object (and its fields) lives in the interpreter's static storage,
 		// keyed by name, so the state survives if the class is unchanged.
@@ -903,7 +936,7 @@ Error IjrScript::reload(bool p_keep_state) {
 	}
 
 	reloading = false;
-	return valid ? OK : ERR_PARSE_ERROR;
+	return parsed_ok ? OK : ERR_PARSE_ERROR;
 }
 
 #ifdef TOOLS_ENABLED
@@ -1023,7 +1056,7 @@ IjrLanguage::IjrLanguage() {
 	singleton = this;
 
 #ifdef TOOLS_ENABLED
-	editor_language = memnew(EditorLanguage);
+	editor_language = memnew(IjrEditorLanguage);
 #endif // TOOLS_ENABLED
 }
 
@@ -1050,6 +1083,13 @@ void IjrLanguage::init() {
 	for (int i = 0; i < core_constant_count; i++) {
 		add_global_constant(StringName(CoreConstants::get_global_constant_name(i)), CoreConstants::get_global_constant_value(i));
 	}
+
+#ifdef TOOLS_ENABLED
+	// Headless CI aid: exercise the editor language without the editor UI.
+	if (OS::get_singleton() && OS::get_singleton()->has_environment("IJR_EDITOR_SELFTEST")) {
+		ijr_editor_language_selftest();
+	}
+#endif // TOOLS_ENABLED
 }
 
 String IjrLanguage::get_type() const {
@@ -1393,8 +1433,103 @@ void IjrLanguage::reload_tool_script(const Ref<Script> &p_script) {
 
 /* LOADER FUNCTIONS */
 
+static Variant::Type _public_type(const String &p_text) {
+	const String text = p_text.trim_suffix("...").strip_edges();
+	if (text == "str" || text == "String") {
+		return Variant::STRING;
+	}
+	if (text == "int") {
+		return Variant::INT;
+	}
+	if (text == "float") {
+		return Variant::FLOAT;
+	}
+	if (text == "bool") {
+		return Variant::BOOL;
+	}
+	if (text.begins_with("array")) {
+		return Variant::ARRAY;
+	}
+	if (text == "nothing" || text == "void" || text.is_empty()) {
+		return Variant::NIL;
+	}
+	const Variant::Type type = Variant::get_type_by_name(text);
+	return type == Variant::VARIANT_MAX ? Variant::NIL : type;
+}
+
+// The interpreter builtins plus the prelude's public helpers, scanned from the
+// prelude source so docs and completion cannot drift from what scripts can call.
+const Vector<IjrPublicFunction> &ijr_public_functions() {
+	static Vector<IjrPublicFunction> functions;
+	static bool scanned = false;
+	if (!scanned) {
+		scanned = true;
+		const char *const builtins[][2] = {
+			{ "print", "value" }, { "printl", "value" }, { "input", "" },
+			{ "inputl", "" }, { "input_int", "" }, { "input_float", "" },
+			{ "str", "value" }, { "int", "value" }, { "float", "value" },
+			{ "bool", "value" }, { "barrier", "" }, { "exp", "value" },
+		};
+		for (const auto &builtin : builtins) {
+			IjrPublicFunction function;
+			function.name = builtin[0];
+			function.params = builtin[1];
+			functions.push_back(function);
+		}
+		for (const String &line : IjrInterpreterBridge::get_prelude_source().split("\n")) {
+			if (!line.begins_with("func ")) {
+				continue;
+			}
+			const int open = line.find("(");
+			const int close = line.rfind(")");
+			if (open < 0 || close < open) {
+				continue;
+			}
+			IjrPublicFunction function;
+			function.name = line.substr(5, open - 5).strip_edges();
+			if (function.name.begins_with("__")) {
+				continue; // Internal plumbing.
+			}
+			function.params = line.substr(open + 1, close - open - 1);
+			const int arrow = line.find("->", close);
+			if (arrow >= 0) {
+				function.ret = line.substr(arrow + 2).strip_edges().trim_suffix(":").strip_edges();
+			}
+			functions.push_back(function);
+		}
+	}
+	return functions;
+}
+
 void IjrLanguage::get_public_functions(List<MethodInfo> *r_functions) const {
-	// TODO(execution): expose the Ijr++ builtins (`print`, `printl`, ...).
+	for (const IjrPublicFunction &function : ijr_public_functions()) {
+		MethodInfo mi;
+		mi.name = function.name;
+		for (const String &part : function.params.split(",")) {
+			const String piece = part.strip_edges();
+			if (piece.is_empty() || piece.begins_with("...")) {
+				continue;
+			}
+			PropertyInfo argument;
+			const int colon = piece.find(":");
+			const int open = piece.find("(");
+			const int close = piece.rfind(")");
+			String type_text;
+			if (open >= 0 && close > open) {
+				argument.name = piece.substr(open + 1, close - open - 1).strip_edges();
+				type_text = piece.substr(0, open).strip_edges();
+			} else if (colon >= 0) {
+				argument.name = piece.substr(0, colon).strip_edges();
+				type_text = piece.substr(colon + 1).strip_edges();
+			} else {
+				argument.name = piece;
+			}
+			argument.type = _public_type(type_text);
+			mi.arguments.push_back(argument);
+		}
+		mi.return_val = PropertyInfo(_public_type(function.ret), "");
+		r_functions->push_back(mi);
+	}
 }
 
 void IjrLanguage::get_public_constants(List<Pair<String, Variant>> *r_constants) const {
@@ -1404,7 +1539,16 @@ void IjrLanguage::get_public_constants(List<Pair<String, Variant>> *r_constants)
 }
 
 void IjrLanguage::get_public_annotations(List<MethodInfo> *r_annotations) const {
-	// TODO(execution): expose `@Risk`, `$QML`, ... as editor annotations.
+	// The parser accepts arbitrary @decorators on declarations; these are the
+	// documented ones (plus @Risk, which has Try/Except arguments).
+	static const char *const annotations[] = {
+		"@Risk", "@inline", "@nodiscard", "@deprecated", "@noexcept", "@pure", "@constexpr"
+	};
+	for (const char *annotation : annotations) {
+		MethodInfo mi;
+		mi.name = annotation;
+		r_annotations->push_back(mi);
+	}
 }
 
 void IjrLanguage::profiling_start() {

@@ -74,6 +74,9 @@ bool ijr_debug_stack_frame(int p_level, String *r_function, String *r_source, in
 
 struct HostAwaitRuntime;
 
+// One cooperative (host-driven) run; defined in ijr_bridge.cpp.
+struct IjrCoopCall;
+
 class IjrInterpreterBridge {
 public:
 	IjrInterpreterBridge(Object *p_owner, const Ref<IjrScript> &p_script, Ijr::Program *p_program);
@@ -119,34 +122,25 @@ private:
 	// its entry installed while it is suspended, and nested calls may reuse it).
 	HashMap<Ijr::FuncDecl *, int> dispatch_refs;
 
-	// A cooperative (host-driven) run suspended on an await, if any.
-	struct CoopCall;
-	std::unique_ptr<CoopCall> coop;
+	// Cooperative (host-driven) runs. The interpreter keeps each run's fiber,
+	// globals and awaitable bindings alive across calls, so several runs can be
+	// live at once (an outer await plus nested script calls).
+	std::vector<std::shared_ptr<IjrCoopCall>> coop_calls;
 	Callable coop_pump;
 	ObjectID coop_pump_tree;
-
-	// Calls that arrived while a cooperative run owned the interpreter; the
-	// parent's driver has one run slot, so they run after it finishes.
-	struct DeferredCall {
-		StringName method;
-		Vector<Variant> args;
-	};
-	std::vector<DeferredCall> deferred_calls;
 
 	Ijr::FuncDecl *_get_dispatch(const StringName &p_key, const Function &p_function, int p_argcount);
 	void _install_dispatch(Ijr::FuncDecl *p_entry);
 	void _uninstall_dispatch(Ijr::FuncDecl *p_entry);
 	Variant::Type _signal_argument_type(const StringName &p_signal);
 	void _poll_host_source();
-	bool _may_reenter() const;
 	bool _can_cooperate(const Function &p_function) const;
-	void _start_cooperative(Ijr::FuncDecl *p_dispatch, const Function &p_function, const StringName &p_method, const std::vector<std::string> &p_argv);
+	bool _step_coop(const std::shared_ptr<IjrCoopCall> &p_call);
+	void _finish_coop(const std::shared_ptr<IjrCoopCall> &p_call);
+	void _reap_coop_calls();
 	void _pump_coop();
-	void _finish_coop();
 	void _connect_pump();
 	void _disconnect_pump();
-	void _defer_call(const StringName &p_method, const Variant **p_args, int p_argcount);
-	void _drain_deferred();
 	void _report_errors(const String &p_errors);
 	Object *_resolve_handle(const std::string &p_handle) const;
 	Variant _text_to_variant(const String &p_text, Variant::Type p_type) const;

@@ -1,0 +1,9 @@
+` @extends Node
+` Hot reload target: the driver rewrites this source while it runs.
+
+class ReloadTarget:
+    Public int counter = 5
+    Public str note = "v1"
+
+    Public func report(child: self) -> str:
+        return "v1 body counter=" + str(self.counter)

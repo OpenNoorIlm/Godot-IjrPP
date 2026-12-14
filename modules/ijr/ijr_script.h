@@ -40,6 +40,21 @@ class IjrLanguage;
 class IjrScriptInstance;
 class PlaceHolderScriptInstance;
 
+struct Token;
+
+// Rewrites `emit sig(args)` tokens to `__ijr_emit_signal("sig", args)` before
+// parsing. Shared by the script loader and the editor language tools.
+void ijr_rewrite_emit_tokens(std::vector<Token> &r_tokens);
+
+// A callable visible to scripts: the interpreter builtins and the module
+// prelude's public helpers (parameters and return type as source text).
+struct IjrPublicFunction {
+	String name;
+	String params;
+	String ret;
+};
+const Vector<IjrPublicFunction> &ijr_public_functions();
+
 namespace Ijr {
 struct ClassDecl;
 struct FuncDecl;
