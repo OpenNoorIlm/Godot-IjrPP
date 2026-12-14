@@ -41,6 +41,7 @@
 
 namespace Ijr {
 struct FuncDecl;
+struct FrameInfo;
 struct Program;
 class Interpreter;
 } // namespace Ijr
@@ -72,6 +73,15 @@ class Interpreter;
 int ijr_debug_stack_depth();
 bool ijr_debug_stack_frame(int p_level, String *r_function, String *r_source, int *r_line, StringName *r_class = nullptr, Object **r_owner = nullptr);
 
+// Debugger levels for IjrLanguage, innermost first: the frames of the active
+// interpreter run (from Interpreter::callStack(), minus the generated dispatch
+// entry) followed by the outer bridge dispatch frames. Locals and expression
+// evaluation are available for the interpreter frames.
+int ijr_debug_level_count();
+bool ijr_debug_level_info(int p_level, String *r_function, String *r_source, int *r_line, StringName *r_class = nullptr, Object **r_owner = nullptr);
+bool ijr_debug_level_locals(int p_level, List<String> *r_names, List<Variant> *r_values);
+String ijr_debug_level_eval(int p_level, const String &p_expression);
+
 struct HostAwaitRuntime;
 
 // One cooperative (host-driven) run; defined in ijr_bridge.cpp.
@@ -89,6 +99,9 @@ public:
 	// Value conversion used by the script instance for properties.
 	static String variant_to_text(const Variant &p_value);
 	Variant text_to_variant(const String &p_text, Variant::Type p_type) const;
+
+	// Class declaring `p_function`, for debugger frames (empty if unknown).
+	StringName debug_class_for_function(const StringName &p_function) const;
 
 
 	Variant call(const StringName &p_method, const Variant **p_args, int p_argcount, Callable::CallError &r_error);
@@ -144,6 +157,7 @@ private:
 	Variant _call_impl(const StringName &p_method, const Variant **p_args, int p_argcount, const Variant &p_callback, Callable::CallError &r_error);
 	std::shared_ptr<IjrCoopCall> _create_coop_call(const StringName &p_method, const Function &p_function, Ijr::FuncDecl *p_dispatch, const Variant **p_args, int p_argcount, const Variant &p_callback);
 	void _invoke_async_callback(const Variant &p_callback, const Variant &p_value);
+	void _on_pause(const Ijr::FrameInfo &p_info);
 	void _report_errors(const String &p_errors);
 	Object *_resolve_handle(const std::string &p_handle) const;
 	Variant _text_to_variant(const String &p_text, Variant::Type p_type) const;

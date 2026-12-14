@@ -10,7 +10,7 @@
   requirements), plus the platform dependencies of a Godot editor build.
 
 Tested with Godot `f2547cfeea` (4.9.dev) and Ijr++ `0.9.0` (the first cooperative driver landed in `b8962bc`, the
-multi-run `CoopRun` API in `cc3fea0`): an interpreter with host awaitable hooks and
+multi-run `CoopRun` API in `cc3fea0`, the debugger surface in `830cf0b`): an interpreter with host awaitable hooks and
 several interleaved cooperative runs.
 
 ## Checkout layout
@@ -76,6 +76,7 @@ frames.
 | `reload_test.tscn` | `res://reload_test.tscn` | hot reload: method body change, field added/removed, state kept, a parse error that keeps the last good program, then a fix |
 | `async_test.tscn` | `res://async_test.tscn` | async calling convention: `call_async(method, callback, args...)` (and engine-side `node.call_async`) delivers an awaiting method's int/Vector2 return value to a callback in a later frame (`async: PASS both results received`) |
 | `cross_frame.tscn` | `res://cross_frame.tscn` | cross-frame `await <signal>`: `_ready` suspends, the main loop continues, the node's own `_process` emits the awaited signal in a later frame (a nested cooperative run), and the per-frame pump resumes it (`cross: PASS resumed with 2`). |
+| `debug_test.tscn` | `-d --breakpoints res://debug_test.ijr:9` with debugger commands on stdin | breakpoint pause, stack (`bt`), locals (`lv`), members (`mv`), in-frame expression (`p base + self.ticks` -> `14`) and stepping (`n`): `9 -> 10 -> 15` |
 | `net_server.tscn` + `net_client.tscn` | see below | ENet RPC in both directions, vector/quaternion/object arguments |
 | `tool_scene.tscn` | `--editor ... res://tool_scene.tscn --quit-after 120` | `@tool` script runs in the editor (`TOOL: _ready ...`) |
 | `error_scene.tscn` | `--editor ... res://error_scene.tscn --quit-after 120` | a broken `@tool` script is reported as `SCRIPT ERROR: Parse Error: ...` |
@@ -115,7 +116,9 @@ IJR_EDITOR_SELFTEST=1 bin/godot.linuxbsd.editor.x86_64 --headless --path modules
   `release_host_awaitable`, `add_host_source`, `HostAwaitable`, `HostValue`,
   `HostSourceFn`) and the multi-run cooperative driver (`CoopRun`,
   `runCooperative`, `bindAwaitable`, `step`, `resume`, `AwaitStep`,
-  `exitCode`, `errorMessage`, `close`) for `await`.
+  `exitCode`, `errorMessage`, `close`) for `await`, plus the debugger surface
+  (`setSourceName`, `callStack`, `frameLocals`, `evalInFrame`, `setPauseHook`,
+  `clearPauseHook`) for the debugger hooks.
 - **Exceptions enabled** for these sources: the SCsub removes
   `-fno-exceptions` (Godot builds with it by default) because Ijr++ reports
   errors with C++ exceptions. They are caught inside `IjrScript::reload()` and
@@ -125,13 +128,14 @@ IJR_EDITOR_SELFTEST=1 bin/godot.linuxbsd.editor.x86_64 --headless --path modules
 
 ## Current status
 
-Checked against Ijr++ `ac8137e` and Godot `f2547cfeea` (see [STATUS.md](STATUS.md)):
+Checked against Ijr++ `830cf0b` and Godot `f2547cfeea` (see [STATUS.md](STATUS.md)):
 
 - Passing: the main test project, `await_test`, `property_test`,
   `reload_test`, `async_test`, `cross_frame` (cross-frame await resumes from a
-  later frame, emitted by the awaiting node's own `_process`), the ENet pair,
-  the editor `@tool` / error-reporting scenes, and the editor language
-  self-test (`IJR_EDITOR_SELFTEST=1`).
+  later frame, emitted by the awaiting node's own `_process`), `debug_test`
+  (headless local debugger: breakpoint, stack, locals, members, eval and
+  stepping), the ENet pair, the editor `@tool` / error-reporting scenes, and
+  the editor language self-test (`IJR_EDITOR_SELFTEST=1`).
 - Cooperative await uses one `CoopRun` per script call (several can be live and
   interleaved), with a per-run `__ijr_await` binding via
   `CoopRun::bindAwaitable`. Nested script calls work; a blocking `run()` is only
@@ -141,8 +145,11 @@ Checked against Ijr++ `ac8137e` and Godot `f2547cfeea` (see [STATUS.md](STATUS.m
   Callable or Ijr function name) start a possibly-awaiting method and deliver
   its return value to the callback when the run completes. A plain synchronous
   call that suspends still returns null to its caller.
-- Debugger surface: not in the parent yet (checked at `cc3fea0`), so locals and
-  eval-in-frame stay empty; the bridge's stack/member debug hooks are as before.
+- Debugger: the parent's `Interpreter` debugger surface (`setSourceName`,
+  `callStack`, `frameLocals`, `evalInFrame`, `setPauseHook`/`clearPauseHook`) is
+  wired into the `ScriptLanguage` hooks. Locals, members, in-frame expression
+  evaluation, breakpoints and step/next/out work; `debug_test.tscn` exercises
+  them through the headless local debugger.
 - Hot reload: a successful reload swaps the program and keeps field state; a
   field added later gets its type's zero value (the initializer is not
   re-run); a failed reload reports the error and preserves the last good

@@ -1325,39 +1325,58 @@ String IjrLanguage::debug_get_error() const {
 }
 
 int IjrLanguage::debug_get_stack_level_count() const {
-	// The interpreter exposes no stack; the bridge reports its own dispatch
-	// stack (one level per active Ijr call).
-	return ijr_debug_stack_depth();
+	// Interpreter frames of the active run, then outer dispatch frames.
+	return ijr_debug_level_count();
 }
 
 int IjrLanguage::debug_get_stack_level_line(int p_level) const {
 	int line = -1;
-	ijr_debug_stack_frame(p_level, nullptr, nullptr, &line);
+	ijr_debug_level_info(p_level, nullptr, nullptr, &line);
 	return line;
 }
 
 String IjrLanguage::debug_get_stack_level_function(int p_level) const {
 	String function;
-	ijr_debug_stack_frame(p_level, &function, nullptr, nullptr);
+	ijr_debug_level_info(p_level, &function, nullptr, nullptr);
 	return function;
 }
 
 String IjrLanguage::debug_get_stack_level_source(int p_level) const {
 	String source;
-	ijr_debug_stack_frame(p_level, nullptr, &source, nullptr);
+	ijr_debug_level_info(p_level, nullptr, &source, nullptr);
 	return source;
 }
 
 void IjrLanguage::debug_get_stack_level_locals(int p_level, List<String> *r_locals, List<Variant> *r_values, int p_max_subitems, int p_max_depth) {
-	// Local variables live in the interpreter's internal environments, which
-	// are not exposed. Needs a parent-repo hook (see modules/ijr/README.md).
+	// Locals of the frame's environment, from Interpreter::frameLocals().
+	ijr_debug_level_locals(p_level, r_locals, r_values);
 }
 
 void IjrLanguage::debug_get_stack_level_members(int p_level, List<String> *r_members, List<Variant> *r_values, int p_max_subitems, int p_max_depth) {
-	// Members of the script class of the frame, with their current values.
 	StringName class_name;
 	Object *owner = nullptr;
-	if (!ijr_debug_stack_frame(p_level, nullptr, nullptr, nullptr, &class_name, &owner) || !owner || class_name.is_empty()) {
+	ijr_debug_level_info(p_level, nullptr, nullptr, nullptr, &class_name, &owner);
+
+	// The frame's locals (which include `self`), then the script object's
+	// fields, without repeating a name.
+	HashSet<String> seen;
+	List<String> local_names;
+	List<Variant> local_values;
+	if (ijr_debug_level_locals(p_level, &local_names, &local_values)) {
+		List<String>::Element *name = local_names.front();
+		List<Variant>::Element *value = local_values.front();
+		while (name) {
+			seen.insert(name->get());
+			r_members->push_back(name->get());
+			r_values->push_back(value ? value->get() : Variant());
+			name = name->next();
+			if (value) {
+				value = value->next();
+			}
+		}
+	}
+
+	if (!owner || class_name.is_empty()) {
 		return;
 	}
 	Ref<IjrScript> script = owner->get_script();
@@ -1366,9 +1385,10 @@ void IjrLanguage::debug_get_stack_level_members(int p_level, List<String> *r_mem
 	}
 	IjrScriptInstance *instance = dynamic_cast<IjrScriptInstance *>(owner->get_script_instance());
 	for (const IjrScript::MemberInfo &member : script->get_member_list()) {
-		if (member.owner_class != class_name) {
+		if (member.owner_class != class_name || seen.has(String(member.name))) {
 			continue;
 		}
+		seen.insert(String(member.name));
 		r_members->push_back(member.name);
 		Variant value;
 		if (instance && instance->get(member.name, value)) {
@@ -1381,7 +1401,7 @@ void IjrLanguage::debug_get_stack_level_members(int p_level, List<String> *r_mem
 
 ScriptInstance *IjrLanguage::debug_get_stack_level_instance(int p_level) {
 	Object *owner = nullptr;
-	if (!ijr_debug_stack_frame(p_level, nullptr, nullptr, nullptr, nullptr, &owner) || !owner) {
+	if (!ijr_debug_level_info(p_level, nullptr, nullptr, nullptr, nullptr, &owner) || !owner) {
 		return nullptr;
 	}
 	return owner->get_script_instance();
@@ -1389,10 +1409,10 @@ ScriptInstance *IjrLanguage::debug_get_stack_level_instance(int p_level) {
 
 Vector<ScriptLanguage::StackInfo> IjrLanguage::debug_get_current_stack_info() {
 	Vector<StackInfo> info;
-	const int depth = ijr_debug_stack_depth();
+	const int depth = ijr_debug_level_count();
 	for (int i = 0; i < depth; i++) {
 		StackInfo level;
-		if (ijr_debug_stack_frame(i, &level.func, &level.file, &level.line) && !level.file.is_empty()) {
+		if (ijr_debug_level_info(i, &level.func, &level.file, &level.line) && !level.file.is_empty()) {
 			info.push_back(level);
 		}
 	}
@@ -1407,7 +1427,8 @@ void IjrLanguage::debug_get_globals(List<String> *r_globals, List<Variant> *r_va
 }
 
 String IjrLanguage::debug_parse_stack_level_expression(int p_level, const String &p_expression, int p_max_subitems, int p_max_depth) {
-	return String();
+	// Debugger input: evaluated in the selected frame by the interpreter.
+	return ijr_debug_level_eval(p_level, p_expression);
 }
 
 void IjrLanguage::reload_all_scripts() {

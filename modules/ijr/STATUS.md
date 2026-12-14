@@ -8,7 +8,7 @@ Legend:
 - **Partial** - works for a documented subset.
 - **Blocked on parent** - needs an API the Ijr++ interpreter does not expose.
 
-Environment: Godot `f2547cfeea` (4.9.dev), Ijr++ `0.9.0` (parent `ac8137e` at the
+Environment: Godot `f2547cfeea` (4.9.dev), Ijr++ `0.9.0` (parent `830cf0b` at the
 time of writing; the await APIs are from `b8962bc`/`cc3fea0`). The only change
 outside `modules/ijr/` is the documented `core/variant/variant_setget.cpp`
 patch in [CORE_CHANGES.md](CORE_CHANGES.md).
@@ -37,8 +37,8 @@ patch in [CORE_CHANGES.md](CORE_CHANGES.md).
 | Editor - completion and call hints | **Complete** | `IJR_EDITOR_SELFTEST=1`: `member completion offers 'speed'`, `global completion offers 'engine_call'`, `call hint for engine_call_on` | `IjrEditorLanguage::complete_code`; the headless editor has no completion UI, so a self-test drives it. |
 | Editor - documentation (global scope) | **Complete** | `get_public_functions` returns the builtins + prelude helpers; annotations `@Risk`, `@inline`, ... | Fed by the shared `ijr_public_functions()` scan so docs cannot drift. |
 | Editor - validation and outline | **Complete** | self-test: `validate: valid code, outline has move`, `validate: parse error with a line`, `find_function('move')` | `EditorLanguage::validate`/`find_function` use the same front end. |
-| Debugger - stack and members | **Complete** | `debug stack: on_ticked (...:178) / _process (...:151)`, `debug members ... ticks = 2 speed = 12` | Dispatch stack (count/function/source/line/class/owner), members of the current frame's class, `get_member_line`, stack-level instance/current stack info, global constants. |
-| Debugger - locals, eval-in-frame, breakpoints/pause | **Blocked on parent** | parent `src/interp/interp.hpp` (`ac8137e`) has no locals/eval/pause hook | `Env` is private and there is no line hook to pause/resume; `debug_get_stack_level_locals` stays empty. |
+| Debugger - stack and members | **Complete** | `debug_test.tscn`: `*Frame 0 - res://debug_test.ijr:9 in function 'compute' / Frame 1 - res://debug_test.ijr:14 in function '_ready'`; `debug members ... speed: 12 ticks: 2` | Interpreter `callStack()` levels (generated dispatch `main` skipped) plus outer dispatch frames; members are frame locals (incl. `self`) plus the script class fields; `get_member_line`, stack-level instance/current stack info, global constants. |
+| Debugger - locals, eval-in-frame, breakpoints/pause | **Complete** | `debug_test.tscn` under `-d --breakpoints res://debug_test.ijr:9`: `lv` -> `base: 12 / self: DebugPlayer(...)`, `p base + self.ticks` -> `14`, `n` steps `9 -> 10 -> 15` | `Interpreter::frameLocals`/`evalInFrame`; the per-line pause hook checks `ScriptDebugger` breakpoints and `lines_left`/`depth` (step/next/out), then calls `debug()` and `line_poll()`. Prelude and dispatch lines are excluded from breakpoint matching. |
 | Variant - scalar primitives | **Complete** | `int result: 42`, `float result: 3.14159`, `bool result: true`, `str result: ...` | int, float, bool, str, null cross directly. |
 | Variant - vector-like values | **Complete** | `pos member: x=3 y=4`, `quat: x=0 w=0.707107`, `plane: normal.y=1 d=5` | Vec2, Vec3, Color, Rect2, Transform2D/3D, AABB, Quaternion, Basis, Plane, Projection have Ijr object representations. |
 | Variant - objects | **Complete** | `target member text: 27179091442`, `_resolve_handle` | Objects cross as instance-id handles (script instances, engine objects). |
@@ -58,6 +58,7 @@ bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res:
 bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res://cross_frame.tscn
 bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res://reload_test.tscn
 bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res://async_test.tscn
+printf 'bt\nlv\np base + self.ticks\nmv\nc\n' | bin/godot.linuxbsd.editor.x86_64 --headless -d --breakpoints res://debug_test.ijr:9 --path modules/ijr/test_project res://debug_test.tscn
 bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res://net_server.tscn &
 bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res://net_client.tscn
 bin/godot.linuxbsd.editor.x86_64 --headless --editor --path modules/ijr/test_project res://tool_scene.tscn --quit-after 120
@@ -70,12 +71,9 @@ and [README.md](README.md) for the feature documentation.
 
 ## Blocked on the parent Ijr++ repo
 
-1. **Debugger surface** - per-frame locals (the `Env` chain), eval-in-frame,
-   and a line/call hook that can pause and resume, for breakpoints and the
-   locals panel.
-2. **Synchronous return of a suspended call** - an async calling convention
+1. **Synchronous return of a suspended call** - an async calling convention
    (the module's `call_async` covers the practical case).
-3. **Non-blocking compiled-backend `await`** - stage 1 in the parent's
+2. **Non-blocking compiled-backend `await`** - stage 1 in the parent's
    `docs/await_design.md`; the interpreter is already non-blocking.
 
 ## Module-side caveats

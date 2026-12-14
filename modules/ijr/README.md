@@ -147,7 +147,7 @@ Injected into every script:
 | `reload_script_on(target)` | hot reload another object's script (dev helper) |
 | `set_script_source(target, text)` | replace a script's source before reloading it (dev helper) |
 | `debug_stack() -> str` | current Ijr call stack (function, file:line) |
-| `debug_members() -> str` | members of the current frame's script class |
+| `debug_members() -> str` | frame locals and script class members of the current frame |
 | `rpc(name, args...)` / `rpc_id(peer, name, args...)` | multiplayer RPC (see `@rpc`) |
 | `await_signal(target, signal)` | one-shot signal wait; returns the awaitable to `await` (see `await`) |
 | `await_signal_cb(target, signal, callback)` | one-shot wait that calls an Ijr function when the signal fires |
@@ -308,13 +308,56 @@ caller's peer id - the pattern the test uses.
 
 ## Debugging
 
-`IjrLanguage` reports the bridge's real dispatch stack: level count, function
-names, source paths and line numbers (`debug_stack()` prints the same data
-from Ijr). `debug_get_stack_level_members` lists the script class members of
-a frame with their current values (`debug_members()`), `get_member_line()`
-resolves method and field lines from the source text, and
-`debug_get_stack_level_instance()` / `debug_get_current_stack_info()` return
-the frame's script instance and stack for the editor's stack trace panel.
+`IjrLanguage` reports a flat debugger stack, innermost first: the frames of the
+active interpreter run (`Interpreter::callStack()`, without the bridge's
+generated `main()`) followed by the outer bridge dispatch frames. Function
+names, source paths and line numbers come from that stack, so they are the
+lines actually executing (not the function declaration line).
+
+- `debug_get_stack_level_locals` maps the level to its interpreter frame and
+  returns `Interpreter::frameLocals()` (name, type, rendered value).
+- `debug_get_stack_level_members` lists those locals (including `self`) plus
+  the script class fields of the frame's object, without repeating a name.
+- `debug_parse_stack_level_expression` evaluates debugger input with
+  `Interpreter::evalInFrame(level, expression)`; the result text is returned,
+  or `error: ...` when it does not parse or fails.
+- `get_member_line()` resolves method and field lines from the source text, and
+  `debug_get_stack_level_instance()` / `debug_get_current_stack_info()` return
+  the frame's script instance and stack for the editor's stack trace panel.
+
+Breakpoints and stepping use the interpreter's per-line pause hook (installed
+on every bridge interpreter). It mirrors GDScript's line opcode: it checks
+`ScriptDebugger::is_breakpoint(line, source)`, honours the debugger's
+`lines_left` and `depth` for step/next/out, calls `ScriptDebugger::debug()` to
+hand control to the local or remote debugger, then `EngineDebugger::line_poll()`.
+The module's injected prelude functions and the generated dispatch entry are
+excluded from breakpoint matching because their line numbers come from their
+own sources. Breakpoints are set by the debugger (editor UI, remote protocol or
+`-b/--breakpoints file:line`), so the language needs no breakpoint virtuals.
+
+The debug path is exercised headless with the local debugger:
+
+```sh
+printf 'bt\nlv\np base + self.ticks\nmv\nc\n' | \
+  bin/godot.linuxbsd.editor.x86_64 --headless -d \
+  --breakpoints res://debug_test.ijr:9 --path modules/ijr/test_project res://debug_test.tscn
+# Debugger Break ...
+# *Frame 0 - res://debug_test.ijr:9 in function 'compute'
+#  Frame 1 - res://debug_test.ijr:14 in function '_ready'
+# base: 12
+# self: DebugPlayer(speed=12, ticks=2)
+# 14
+# base: 12
+# self: DebugPlayer(speed=12, ticks=2)
+# speed: 12
+# ticks: 2
+# DEBUG TEST: doubled=14
+```
+
+Limitations: `frameLocals` reports the declarations of the frame's own
+environment (eval-in-frame still resolves names through the parent scopes);
+the prelude is not breakpointable; the breakpoint source string must match the
+script's resource path.
 
 Editor error reporting: the `ScriptLanguage` API has no function to push
 messages into the editor's error list. Errors reach it through
@@ -324,22 +367,6 @@ debugger's `error` message). The module reports parse errors from
 `ERR_PRINT`, so both show up in the editor's error log (the `error_scene.tscn`
 test opens an intentionally broken `@tool` script and produces
 `SCRIPT ERROR: Parse Error: ... at: IjrScript::reload (res://broken_tool.ijr:7)`).
-
-What is not available, and why:
-
-- **Breakpoints**: this Godot version's `ScriptLanguage` has no breakpoint
-  virtuals (`get_breakpoints`/`set_breakpoint` do not exist), and pausing needs
-  line hooks in the interpreter. The debugger UI talks to the remote debugger
-  protocol instead.
-- **Locals and in-frame expressions**: the public interpreter surface
-  (`src/interp/interp.hpp`) is only
-  `run`, `repl`, `startSession`, `execCell`, `restartSession`,
-  `setModuleLoader`, `setModulePaths`. There is no locals access and no
-  eval-in-frame; `Env` is private to `src/interp/interp.cpp`.
-
-For those the parent repo must expose, per frame: the active `Env` chain
-(name/type/value of locals), an eval-in-frame entry point, and a line/call
-hook that can pause and resume execution.
 
 ## `await`
 
@@ -400,16 +427,20 @@ The Godot half of the wiring: `IjrSignalAwaitable` is a one-shot
 
 ## Locals and expression evaluation
 
-`src/interp` exposes no session API for locals or evaluation (the `Interpreter`
-public surface is only `run()`/`repl()`, and `Env` is private), so the debugger
-hooks for locals and in-frame expressions stay empty. They need the parent
-hooks described in "Debugging".
+Locals and in-frame expressions now use the parent debugger surface:
+`Interpreter::frameLocals(frame)` fills the locals panel and
+`Interpreter::evalInFrame(frame, expr)` answers debugger expressions (see
+"Debugging"). The expression may have side effects and resolves names through
+the frame's parent scopes; only the frame environment's own declarations are
+listed as locals.
 
 ## Known limitations
 
 - `await` works (fibers, host awaitables, cross-frame cooperative resume for
   scripts that cannot be re-entered); scripts with engine callbacks keep the
-  blocking driver. No full debugger (see above).
+  blocking driver. The debugger has breakpoints, stepping, locals, members and
+  in-frame evaluation; it has no watch expressions beyond the debugger's own
+  eval, and breakpoints do not apply to the injected prelude.
 - Ijr values have value semantics (`x := self` is the exception because the
   script object is reached through a pointer).
 - The interpreter has no host-callback hook: engine access goes through the
@@ -422,16 +453,15 @@ hooks described in "Debugging".
 
 ## Parent-repo asks that remain
 
-Done: the resumable await driver (`runCooperative`/`stepAwait`/`resume`), and
-the multi-run/scoped-binding API (`CoopRun` handles, `CoopRun::bindAwaitable`,
-`release_host_awaitable`), which the bridge now uses.
+Done: the resumable await driver (`runCooperative`/`stepAwait`/`resume`), the
+multi-run/scoped-binding API (`CoopRun` handles, `CoopRun::bindAwaitable`,
+`release_host_awaitable`), which the bridge now uses, and the debugger surface
+(`setSourceName`, `callStack`, `frameLocals`, `evalInFrame`, `setPauseHook`).
 
-1. **Debugger surface**: per-frame locals (the `Env` chain), eval-in-frame, and
-   a line/call hook that can pause and resume, for breakpoints and locals.
-2. **Non-blocking compiled await** (stage 1 in `docs/await_design.md`): the
+1. **Non-blocking compiled await** (stage 1 in `docs/await_design.md`): the
    state-machine/coroutine lowering, if the compiled backend should await
    without blocking too.
-3. **Suspended-call return values**: a call that suspends cannot give its
+2. **Suspended-call return values**: a call that suspends cannot give its
    return value to the synchronous Godot caller. The module provides the
    `call_async(method, callback, args...)` convention (engine code:
    `node.call_async(...)`) so callers can opt into a callback; a truly

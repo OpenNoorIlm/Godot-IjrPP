@@ -34,12 +34,15 @@
 #include "ijr_script.h"
 
 #include "core/io/marshalls.h"
+#include "core/debugger/engine_debugger.h"
+#include "core/debugger/script_debugger.h"
 #include "core/object/class_db.h"
 #include "core/os/mutex.h"
 #include "core/os/os.h"
 #include "core/string/print_string.h"
 #include "core/string/ustring.h"
 #include "core/templates/hashfuncs.h"
+#include "core/templates/hash_set.h"
 #include "scene/main/node.h"
 #include "scene/main/scene_tree.h"
 
@@ -448,6 +451,149 @@ uint64_t _next_debug_token() {
 	return ++token;
 }
 
+// The interpreter run currently executing on this thread, for the debugger
+// callbacks (which reach the bridge through IjrLanguage). Nested runs stack.
+struct IjrDebugContext {
+	Ijr::Interpreter *interpreter = nullptr;
+	IjrInterpreterBridge *bridge = nullptr;
+};
+
+std::vector<IjrDebugContext> &_debug_contexts() {
+	static thread_local std::vector<IjrDebugContext> contexts;
+	return contexts;
+}
+
+struct IjrDebugContextGuard {
+	IjrDebugContextGuard(Ijr::Interpreter *p_interpreter, IjrInterpreterBridge *p_bridge) {
+		_debug_contexts().push_back({ p_interpreter, p_bridge });
+	}
+	~IjrDebugContextGuard() {
+		if (!_debug_contexts().empty()) {
+			_debug_contexts().pop_back();
+		}
+	}
+};
+
+Ijr::Interpreter *_current_interpreter() {
+	const std::vector<IjrDebugContext> &contexts = _debug_contexts();
+	return contexts.empty() ? nullptr : contexts.back().interpreter;
+}
+
+IjrInterpreterBridge *_current_bridge() {
+	const std::vector<IjrDebugContext> &contexts = _debug_contexts();
+	return contexts.empty() ? nullptr : contexts.back().bridge;
+}
+
+// Step state of the local/remote debugger: the call depth at the last break,
+// so `next`/`out` do not stop in callees.
+thread_local int _debugger_break_depth = 0;
+
+// One entry of the flat debugger stack exposed to IjrLanguage.
+struct IjrDebugLevel {
+	String function;
+	String source;
+	int line = -1;
+	StringName class_name;
+	Object *owner = nullptr;
+	bool interpreter_frame = false;
+	int interpreter_index = -1;
+};
+
+// Functions injected by the module prelude: their line numbers are unrelated
+// to the script's, so a script breakpoint must not match them.
+bool _is_prelude_function(const String &p_name) {
+	static HashSet<String> names;
+	static bool built = false;
+	if (!built) {
+		built = true;
+		for (const String &line : IjrInterpreterBridge::get_prelude_source().split("\n")) {
+			const int pos = line.find("func ");
+			if (pos < 0) {
+				continue;
+			}
+			int end = pos + 5;
+			while (end < line.length()) {
+				const char32_t c = line[end];
+				if (!(c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) {
+					break;
+				}
+				end++;
+			}
+			names.insert(line.substr(pos + 5, end - pos - 5));
+		}
+	}
+	return names.has(p_name);
+}
+
+void _collect_debug_levels(Vector<IjrDebugLevel> &r_levels) {
+	const Vector<IjrDebugFrame> &bridge_stack = _debug_stack();
+	Ijr::Interpreter *interpreter = _current_interpreter();
+	IjrInterpreterBridge *bridge = _current_bridge();
+	bool has_interpreter_frames = false;
+
+	if (interpreter) {
+		const std::vector<Ijr::FrameInfo> frames = interpreter->callStack();
+		// The bridge runs a generated main() around every call; it is the
+		// outermost frame, not a script frame.
+		int last = (int)frames.size();
+		if (last > 0 && frames[last - 1].function == "main") {
+			last--;
+		}
+		for (int i = 0; i < last; i++) {
+			IjrDebugLevel level;
+			level.function = _gs(frames[i].function);
+			level.source = _gs(frames[i].file);
+			level.line = frames[i].line;
+			level.interpreter_frame = true;
+			level.interpreter_index = i;
+			if (!bridge_stack.is_empty()) {
+				const IjrDebugFrame &inner = bridge_stack[bridge_stack.size() - 1];
+				level.owner = inner.owner;
+				level.class_name = inner.class_name;
+				if (i > 0 && bridge) {
+					const StringName declared = bridge->debug_class_for_function(StringName(_gs(frames[i].function)));
+					if (!declared.is_empty()) {
+						level.class_name = declared;
+					}
+				}
+			}
+			r_levels.push_back(level);
+			has_interpreter_frames = true;
+		}
+	}
+
+	// Outer dispatch frames (nested script calls) below the active run. The
+	// innermost dispatch frame is already represented by the interpreter
+	// frames (or by itself when there is no active run).
+	for (int b = has_interpreter_frames ? 1 : 0; b < bridge_stack.size(); b++) {
+		const IjrDebugFrame &frame = bridge_stack[bridge_stack.size() - 1 - b];
+		IjrDebugLevel level;
+		level.function = frame.function;
+		level.source = frame.source;
+		level.line = frame.line;
+		level.class_name = frame.class_name;
+		level.owner = frame.owner;
+		r_levels.push_back(level);
+	}
+}
+
+Variant _frame_value_to_variant(const Ijr::FrameValue &p_value) {
+	const String text = _gs(p_value.text);
+	if (p_value.type == "int") {
+		return text.to_int();
+	}
+	if (p_value.type == "float") {
+		return text.to_float();
+	}
+	if (p_value.type == "bool") {
+		return text == "true";
+	}
+	if (p_value.type == "null") {
+		return Variant();
+	}
+	return text;
+}
+
 } // namespace
 
 int ijr_debug_stack_depth() {
@@ -476,6 +622,75 @@ bool ijr_debug_stack_frame(int p_level, String *r_function, String *r_source, in
 		*r_owner = frame.owner;
 	}
 	return true;
+}
+
+int ijr_debug_level_count() {
+	Vector<IjrDebugLevel> levels;
+	_collect_debug_levels(levels);
+	return levels.size();
+}
+
+bool ijr_debug_level_info(int p_level, String *r_function, String *r_source, int *r_line, StringName *r_class, Object **r_owner) {
+	Vector<IjrDebugLevel> levels;
+	_collect_debug_levels(levels);
+	if (p_level < 0 || p_level >= levels.size()) {
+		return false;
+	}
+	const IjrDebugLevel &level = levels[p_level];
+	if (r_function) {
+		*r_function = level.function;
+	}
+	if (r_source) {
+		*r_source = level.source;
+	}
+	if (r_line) {
+		*r_line = level.line;
+	}
+	if (r_class) {
+		*r_class = level.class_name;
+	}
+	if (r_owner) {
+		*r_owner = level.owner;
+	}
+	return true;
+}
+
+bool ijr_debug_level_locals(int p_level, List<String> *r_names, List<Variant> *r_values) {
+	Vector<IjrDebugLevel> levels;
+	_collect_debug_levels(levels);
+	if (p_level < 0 || p_level >= levels.size() || !levels[p_level].interpreter_frame) {
+		return false;
+	}
+	Ijr::Interpreter *interpreter = _current_interpreter();
+	if (!interpreter) {
+		return false;
+	}
+	for (const Ijr::FrameValue &value : interpreter->frameLocals(levels[p_level].interpreter_index)) {
+		if (r_names) {
+			r_names->push_back(_gs(value.name));
+		}
+		if (r_values) {
+			r_values->push_back(_frame_value_to_variant(value));
+		}
+	}
+	return true;
+}
+
+String ijr_debug_level_eval(int p_level, const String &p_expression) {
+	Vector<IjrDebugLevel> levels;
+	_collect_debug_levels(levels);
+	if (p_level < 0 || p_level >= levels.size() || !levels[p_level].interpreter_frame) {
+		return "error: no such frame";
+	}
+	Ijr::Interpreter *interpreter = _current_interpreter();
+	if (!interpreter) {
+		return "error: no running interpreter";
+	}
+	const Ijr::EvalResult result = interpreter->evalInFrame(levels[p_level].interpreter_index, _ss(p_expression));
+	if (!result.ok) {
+		return "error: " + _gs(result.error);
+	}
+	return _gs(result.text);
 }
 
 // ============================================================================
@@ -1022,6 +1237,9 @@ IjrInterpreterBridge::IjrInterpreterBridge(Object *p_owner, const Ref<IjrScript>
 	// The host event-loop turn: completes the pending host awaitable when a
 	// signal has fired.
 	interpreter->add_host_source([this]() { _poll_host_source(); });
+	// Per-line hook for breakpoints and stepping. It reads the debugger state
+	// lazily, so it is cheap when no debugger is attached.
+	interpreter->setPauseHook([this](const Ijr::FrameInfo &p_info) { _on_pause(p_info); });
 	for (const KeyValue<StringName, IjrScript::FunctionInfo> &entry : p_script->get_functions()) {
 		Function function;
 		function.decl = entry.value.decl;
@@ -1061,6 +1279,11 @@ void IjrInterpreterBridge::reload(Ijr::Program *p_program, const HashMap<StringN
 	// Parsed entry points refer to the old program's declarations.
 	dispatch_cache.clear();
 	dispatch_index.clear();
+}
+
+StringName IjrInterpreterBridge::debug_class_for_function(const StringName &p_function) const {
+	HashMap<StringName, Function>::ConstIterator entry = functions.find(p_function);
+	return entry ? entry->value.class_name : StringName();
 }
 
 // Builds (once) the dispatch entry point for a function called with
@@ -1576,6 +1799,7 @@ bool IjrInterpreterBridge::_step_coop(const std::shared_ptr<IjrCoopCall> &p_call
 		}
 		{
 			IjrStreamGuard guard(&p_call->output, &p_call->input, p_call->errors.rdbuf());
+			IjrDebugContextGuard debug_guard(interpreter.get(), this);
 			step = p_call->run.step();
 		}
 		if (await_runtime) {
@@ -1679,6 +1903,56 @@ void IjrInterpreterBridge::_disconnect_pump() {
 	}
 	coop_pump = Callable();
 	coop_pump_tree = ObjectID();
+}
+
+void IjrInterpreterBridge::_on_pause(const Ijr::FrameInfo &p_info) {
+	if (!EngineDebugger::is_active()) {
+		return;
+	}
+	ScriptDebugger *script_debugger = EngineDebugger::get_script_debugger();
+	IjrLanguage *language = IjrLanguage::get_singleton();
+	if (!script_debugger || !language) {
+		return;
+	}
+
+	const String source = _gs(p_info.file);
+	const String function = _gs(p_info.function);
+	int depth = -1;
+	const auto current_depth = [&]() {
+		if (depth < 0) {
+			Ijr::Interpreter *active = _current_interpreter();
+			depth = active ? (int)active->callStack().size() : 0;
+		}
+		return depth;
+	};
+
+	// Breakpoints match script lines only: the injected prelude and the
+	// generated dispatch entry reuse line numbers from their own sources.
+	bool breakable = !_is_prelude_function(function);
+	if (breakable && function == "main" && current_depth() <= 1) {
+		breakable = false;
+	}
+
+	bool do_break = false;
+	if (script_debugger->get_lines_left() > 0) {
+		const int call_depth = current_depth();
+		const int mode = script_debugger->get_depth(); // -1 step, 0 next, 1 out
+		const bool eligible = mode < 0 || (mode == 0 ? call_depth <= _debugger_break_depth : call_depth < _debugger_break_depth);
+		if (eligible) {
+			script_debugger->set_lines_left(script_debugger->get_lines_left() - 1);
+		}
+		if (script_debugger->get_lines_left() <= 0) {
+			do_break = true;
+		}
+	}
+	if (breakable && script_debugger->is_breakpoint(p_info.line, StringName(source))) {
+		do_break = true;
+	}
+	if (do_break) {
+		_debugger_break_depth = current_depth();
+		script_debugger->debug(language);
+	}
+	EngineDebugger::get_singleton()->line_poll();
 }
 
 void IjrInterpreterBridge::_report_errors(const String &p_errors) {
@@ -2244,6 +2518,7 @@ std::shared_ptr<IjrCoopCall> IjrInterpreterBridge::_create_coop_call(const Strin
 	const std::vector<std::string> argv = {
 		_ss(String::num_uint64((uint64_t)owner->get_instance_id())),
 	};
+	interpreter->setSourceName(_ss(p_function.source_path));
 	call->run = interpreter->runCooperative(*program, argv);
 	coop_calls.push_back(call);
 	return call;
@@ -2364,6 +2639,8 @@ Variant IjrInterpreterBridge::_call_impl(const StringName &p_method, const Varia
 	std::ostringstream interpreter_errors;
 	{
 		IjrStreamGuard guard(&output, &input, interpreter_errors.rdbuf());
+		IjrDebugContextGuard debug_guard(interpreter.get(), this);
+		interpreter->setSourceName(_ss(function.source_path));
 		interpreter->run(*program, argv);
 	}
 	_uninstall_dispatch(dispatch);

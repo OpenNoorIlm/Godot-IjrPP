@@ -1,0 +1,16 @@
+` @extends Node
+` Debugger test: a breakpoint inside a nested call.
+
+class DebugPlayer:
+    Public int speed = 12
+    Public int ticks = 0
+
+    Public func compute(child: self, int(base)) -> int:
+        local := base + self.ticks
+        return local
+
+    Public func _ready(child: self) -> nothing:
+        self.ticks = 2
+        doubled := self.compute(self.speed)
+        printl("DEBUG TEST: doubled=" + str(doubled))
+        engine_call_on(engine_call("get_tree"), "quit")
