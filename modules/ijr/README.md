@@ -292,55 +292,60 @@ hook that can pause and resume execution.
 
 ## `await`
 
-The Ijr++ interpreter implements `await` with stackful fibers (ABI 2+):
-`await e` suspends the fiber until the awaitable completes and the host driver
-(`driveAwait`) advances it. The interpreter also exposes host awaitable hooks
-(ABI 4): `Interpreter::create_host_awaitable(name)` returns a `HostAwaitable`
-the host completes from a callback, and `add_host_source(poll)` registers the
-host event-loop turn polled once per await turn. The module uses both.
+The Ijr++ interpreter implements `await` with stackful fibers, and since
+`b8962bc` it also has a cooperative (host-driven) driver: `runCooperative(prog)`
+starts `main` on a fiber owned by the interpreter and returns at the first
+await, `stepAwait()` polls one host-source turn and resumes if the awaitable is
+ready, `resume()` resumes without polling, and `exitCode()`/`errorMessage()`
+report the result. The host awaitable hooks (`create_host_awaitable`,
+`add_host_source`) are unchanged. The module uses all of this.
 
-What works in a Godot script today:
+What works in a Godot script:
 
 - `await ijr::after(ticks, value)` - the interpreter's tick-based timer source.
 - `value := await await_signal(target, "sig")` - `await_signal` connects the
   Godot signal once through `IjrSignalAwaitable` and returns the host awaitable
   bound to `__ijr_await`; the signal's resume callback queues its arguments and
-  the host source completes the awaitable. `await_signal(target, "sig")` as a
-  statement followed by `await __ijr_await` is equivalent. int/float/bool/str
-  signal arguments come back as the await value.
-- `await_signal_cb(target, "sig", "on_sig")` - callback style: it returns
-  immediately and the Ijr function runs when the signal fires, so it is truly
-  non-blocking and spans frames.
+  the host source completes the awaitable. int/float/bool/str arguments come
+  back as the await value.
+- `await_signal_cb(target, "sig", "on_sig")` - callback style: returns
+  immediately, the Ijr function runs when the signal fires.
 - `emit_later(target, "sig", delay_ms, value)` - test helper that makes the
   host source emit a signal after a delay.
+- **Cross-frame `await`**: for an eligible call the bridge starts a
+  cooperative run, returns to the Godot main loop when the await is
+  `NotReady`, and a `process_frame` pump polls the host source and calls
+  `stepAwait()` until the run completes. `cross_frame.tscn` prints
+  `cross: PASS resumed with 2` after the awaited signal is emitted in a later
+  frame.
 
-A blocking `await` cannot span Godot frames with the current interpreter:
+A call is driven cooperatively only when it is safe:
 
-- `driveAwait()` loops synchronously on the calling thread until the awaitable
-  completes, and the host source runs inside that loop. Godot's main loop
-  (and therefore `_process`, timers, real signals) cannot advance meanwhile.
-- There is no hook to return from `Interpreter::run()` while the fiber is
-  suspended and resume it later: `Fiber` is a local of `runFiber()`, so
-  returning from `run()` destroys the suspended stack.
-- Evidence: the `cross_frame` test scene awaits a signal emitted by `_process`;
-  the interpreter instead hits its 10M-turn guard ("await: awaitable never
-  completed") and only then does `_process` run (frames 1, 2, 3).
+- the function's body contains `await` and it returns nothing (a
+  value-returning call would lose its result when it suspends),
+- the owner is a `Node` inside a `SceneTree` (the pump needs `process_frame`),
+- the script has no other engine entry points Godot could call while the await
+  is pending (`_process`, `_physics_process`, `_input`, `_notification`,
+  `_get`, `_set`, `_get_property_list`, ...). Otherwise the call keeps the
+  blocking driver the module used before.
 
-What the parent repo must expose for a non-blocking `await signal`: a
-resumable driver - e.g. `Interpreter::step_await()`/`resume()` (or a host
-source that can yield back to the host) plus a fiber whose lifetime is owned by
-the `Interpreter` instead of a local variable - so a suspended run can return
-to Godot and continue on a later frame.
+Why: the parent driver has **one cooperative run slot per `Interpreter`**, so
+re-entering it would abandon the suspended run. While a cooperative run is
+active, nested script calls are deferred (queued, up to 64) and run after it
+finishes; their immediate return value is a default. Scripts with engine
+callbacks therefore stay on the blocking driver.
 
-Nested async calls share one `__ijr_await` global binding (the interpreter has
-no per-frame binding API); only functions whose body contains `await` bind one,
-so nested synchronous calls (property getters, engine callbacks) no longer
-clobber an outer await. A per-run/per-frame binding API would remove the
-remaining nested-async limitation.
+Binding scope: each script instance has its own `Ijr::Interpreter`, its own
+`HostAwaitRuntime` and its own host source, so instances do not share
+awaitables. Within one instance host awaitables are bound by the global name
+`__ijr_await`; only functions whose body contains `await` bind one, so nested
+synchronous calls (property getters, engine callbacks) do not clobber an outer
+await. Bindings are never removed (no API to scope or release them).
 
-The Godot half is in place: `IjrSignalAwaitable` is a one-shot `CallableCustom`
-around a signal with a resume callback, and the bridge wires it to
-`HostAwaitable::complete()`.
+The Godot half of the wiring: `IjrSignalAwaitable` is a one-shot
+`CallableCustom` around a signal whose resume callback completes the
+`HostAwaitable`; `IjrPumpCallable` connects the per-frame pump to
+`SceneTree::process_frame`.
 
 ## Locals and expression evaluation
 
@@ -351,8 +356,9 @@ hooks described in "Debugging".
 
 ## Known limitations
 
-- `await` works (fibers, host awaitables) but a blocking await cannot span
-  Godot frames; use `await_signal_cb` for that. No full debugger (see above).
+- `await` works (fibers, host awaitables, cross-frame cooperative resume for
+  scripts that cannot be re-entered); scripts with engine callbacks keep the
+  blocking driver. No full debugger (see above).
 - Ijr values have value semantics (`x := self` is the exception because the
   script object is reached through a pointer).
 - The interpreter has no host-callback hook: engine access goes through the
@@ -365,11 +371,15 @@ hooks described in "Debugging".
 
 ## Parent-repo asks that remain
 
-1. **Resumable await driver**: `step_await()`/`resume()` (or a host source that
-   can yield), with the fiber owned by the `Interpreter`, so a blocking
-   `await signal` can span Godot frames.
-2. **Scoped host awaitable bindings**: bind an awaitable to a run/frame instead
-   of the global name `__ijr_await`, so nested async calls do not share it.
+Done: the resumable await driver (`runCooperative`/`stepAwait`/`resume`,
+interpreter-owned fibers, `b8962bc`).
+
+1. **Scoped host awaitable bindings**: bind an awaitable to a run/frame instead
+   of the global name `__ijr_await`, so nested async calls do not share it, and
+   allow releasing a binding.
+2. **Multiple cooperative slots** (or documented re-entrancy rules): today one
+   run slot per `Interpreter` means nested script calls cannot run while an
+   await is pending, so scripts with engine callbacks keep the blocking driver.
 3. **Debugger surface**: per-frame locals (the `Env` chain), eval-in-frame, and
    a line/call hook that can pause and resume, for breakpoints and locals.
 4. **Non-blocking compiled await** (stage 1 in `docs/await_design.md`): the

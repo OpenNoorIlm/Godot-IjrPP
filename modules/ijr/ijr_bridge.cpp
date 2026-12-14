@@ -39,6 +39,9 @@
 #include "core/os/os.h"
 #include "core/string/print_string.h"
 #include "core/string/ustring.h"
+#include "core/templates/hashfuncs.h"
+#include "scene/main/node.h"
+#include "scene/main/scene_tree.h"
 
 // Ijr++ interpreter and front end, compiled into this module from the parent
 // checkout (`<IjrPP>/src`).
@@ -57,6 +60,7 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include <algorithm>
 
 // ============================================================================
 //  Helpers
@@ -382,6 +386,39 @@ private:
 	std::streambuf *old_err = nullptr;
 };
 
+// The per-frame callback that advances a suspended cooperative run. A custom
+// callable (instead of callable_mp) because the bridge is not a Godot Object;
+// get_object() returns the script owner so the engine drops the connection if
+// the owner is freed first.
+class IjrPumpCallable : public CallableCustom {
+public:
+	IjrPumpCallable(std::function<void()> p_function, ObjectID p_owner) :
+			function(std::move(p_function)), owner_id(p_owner) {}
+
+	virtual uint32_t hash() const override { return hash_djb2_one_64((uint64_t)owner_id); }
+	virtual String get_as_text() const override { return "IjrPumpCallable"; }
+	virtual CompareEqualFunc get_compare_equal_func() const override { return &_compare_equal; }
+	virtual CompareLessFunc get_compare_less_func() const override { return &_compare_less; }
+	virtual ObjectID get_object() const override { return owner_id; }
+	virtual void call(const Variant **, int, Variant &r_return_value, Callable::CallError &r_call_error) const override {
+		r_call_error.error = Callable::CallError::CALL_OK;
+		if (function) {
+			function();
+		}
+	}
+
+private:
+	static bool _compare_equal(const CallableCustom *p_a, const CallableCustom *p_b) {
+		return static_cast<const IjrPumpCallable *>(p_a)->owner_id == static_cast<const IjrPumpCallable *>(p_b)->owner_id;
+	}
+	static bool _compare_less(const CallableCustom *p_a, const CallableCustom *p_b) {
+		return (uint64_t)static_cast<const IjrPumpCallable *>(p_a)->owner_id < (uint64_t)static_cast<const IjrPumpCallable *>(p_b)->owner_id;
+	}
+
+	std::function<void()> function;
+	ObjectID owner_id;
+};
+
 // The interpreter uses the process-wide std::cout/std::cin, so only one run
 // may execute at a time. Nested runs (a script call triggered from inside a
 // host call) already own the lock and stack their own stream redirection.
@@ -398,11 +435,17 @@ struct IjrDebugFrame {
 	int line = -1;
 	StringName class_name;
 	Object *owner = nullptr;
+	uint64_t token = 0; // identifies a frame that outlives a call (cooperative run)
 };
 
 Vector<IjrDebugFrame> &_debug_stack() {
 	static thread_local Vector<IjrDebugFrame> stack;
 	return stack;
+}
+
+uint64_t _next_debug_token() {
+	static uint64_t token = 0;
+	return ++token;
 }
 
 } // namespace
@@ -467,6 +510,21 @@ struct HostAwaitRuntime {
 	std::deque<PendingSignal> signal_args; // arguments of fired signals
 	uint64_t next_generation = 1;
 	Mutex mutex;
+};
+
+// A cooperative (host-driven) run. Unlike a blocking run, the interpreter
+// keeps its fiber alive between steps, so the run's stream buffers and
+// bookkeeping cannot live on the C++ stack of call(): they live here until the
+// run completes in the per-frame pump.
+struct IjrInterpreterBridge::CoopCall {
+	Ijr::FuncDecl *dispatch = nullptr;
+	bool creates_awaitable = false;
+	uint64_t debug_token = 0;
+	IjrHostInputBuffer input;
+	IjrHostOutputBuffer output;
+	std::ostringstream errors;
+	bool returned = false;
+	std::string result;
 };
 
 const char *const _ijr_host_prelude = R"IJR(` ==== Ijr++ <-> Godot host bindings, injected by modules/ijr ====
@@ -963,7 +1021,31 @@ IjrInterpreterBridge::IjrInterpreterBridge(Object *p_owner, const Ref<IjrScript>
 	}
 }
 
-IjrInterpreterBridge::~IjrInterpreterBridge() = default;
+IjrInterpreterBridge::~IjrInterpreterBridge() {
+	_disconnect_pump();
+	if (coop) {
+		// Cancel the suspended run while its stream buffers are still alive.
+		// runCooperative() unwinds the old fiber first; a trivial program then
+		// completes immediately (the public API has no explicit cancel).
+		try {
+			Lexer lexer("func main() -> int:\n    return 0\n");
+			Parser parser(lexer.tokenize());
+			std::unique_ptr<Ijr::Program> trivial = parser.parse_program();
+			if (trivial) {
+				interpreter->runCooperative(*trivial);
+			}
+		} catch (...) {
+		}
+		Vector<IjrDebugFrame> &stack = _debug_stack();
+		for (int i = stack.size() - 1; i >= 0; i--) {
+			if (stack[i].token == coop->debug_token) {
+				stack.remove_at(i);
+				break;
+			}
+		}
+		coop.reset();
+	}
+}
 
 void IjrInterpreterBridge::reload(Ijr::Program *p_program, const HashMap<StringName, IjrScript::FunctionInfo> &p_functions) {
 	program = p_program;
@@ -1050,16 +1132,32 @@ Ijr::FuncDecl *IjrInterpreterBridge::_get_dispatch(const StringName &p_key, cons
 }
 
 void IjrInterpreterBridge::_install_dispatch(Ijr::FuncDecl *p_entry) {
+	// A cooperative run keeps its entry installed while suspended, and a
+	// nested call may ask for the same entry: count users instead of moving it.
+	HashMap<Ijr::FuncDecl *, int>::Iterator ref = dispatch_refs.find(p_entry);
+	if (ref) {
+		ref->value++;
+		return;
+	}
 	for (size_t i = 0; i < dispatch_cache.size(); i++) {
 		if (dispatch_cache[i].get() == p_entry) {
 			program->free_funcs.push_back(std::move(dispatch_cache[i]));
 			dispatch_cache.erase(dispatch_cache.begin() + i);
+			dispatch_refs[p_entry] = 1;
 			return;
 		}
 	}
 }
 
 void IjrInterpreterBridge::_uninstall_dispatch(Ijr::FuncDecl *p_entry) {
+	HashMap<Ijr::FuncDecl *, int>::Iterator ref = dispatch_refs.find(p_entry);
+	if (!ref) {
+		return;
+	}
+	if (--ref->value > 0) {
+		return;
+	}
+	dispatch_refs.remove(ref);
 	for (size_t i = program->free_funcs.size(); i > 0; i--) {
 		if (program->free_funcs[i - 1].get() == p_entry) {
 			dispatch_cache.push_back(std::move(program->free_funcs[i - 1]));
@@ -1429,16 +1527,17 @@ void IjrInterpreterBridge::_poll_host_source() {
 		if (slot.completed) {
 			return;
 		}
-		// Drop signals fired for an earlier (already finished) await.
+		// Pick the signal fired for this await. Entries for other awaits stay
+		// queued: an outer await may be pending while a nested one runs, and
+		// generations are never reused.
 		const uint64_t generation = slot.generation;
-		while (!await_runtime->signal_args.empty() && await_runtime->signal_args.front().generation != generation) {
-			await_runtime->signal_args.pop_front();
-		}
-		if (await_runtime->signal_args.empty()) {
+		auto pending = std::find_if(await_runtime->signal_args.begin(), await_runtime->signal_args.end(),
+				[generation](const HostAwaitRuntime::PendingSignal &p) { return p.generation == generation; });
+		if (pending == await_runtime->signal_args.end()) {
 			return;
 		}
-		const Vector<Variant> args = await_runtime->signal_args.front().args;
-		await_runtime->signal_args.pop_front();
+		const Vector<Variant> args = pending->args;
+		await_runtime->signal_args.erase(pending);
 		slot.completed = true;
 		// Copy the handle: completing runs on_complete handlers, which may push
 		// nested slots and invalidate `slot`.
@@ -1463,6 +1562,229 @@ void IjrInterpreterBridge::_poll_host_source() {
 		}
 	}
 	awaitable.complete(value);
+}
+
+// Whether Godot may call this script again while an await is pending. The
+// parent's cooperative driver has one run slot per Interpreter, so re-entering
+// it would abandon the suspended run: only scripts without other engine entry
+// points are driven cooperatively. Everything else keeps the blocking driver
+// (which is what the module used before).
+bool IjrInterpreterBridge::_may_reenter() const {
+	static const char *const callbacks[] = {
+		"_process", "_physics_process", "_input", "_shortcut_input",
+		"_unhandled_input", "_unhandled_key_input", "_notification", "_get", "_set",
+		"_get_property_list", "_get_owned_property_list", "_validate_property",
+		"_property_can_revert", "_property_get_revert", "_to_string",
+	};
+	Object *script_object = owner ? (Object *)owner->get_script() : nullptr;
+	Script *script = Object::cast_to<Script>(script_object);
+	if (!script) {
+		return true;
+	}
+	for (const char *callback : callbacks) {
+		if (script->has_method(StringName(callback))) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool IjrInterpreterBridge::_can_cooperate(const Function &p_function) const {
+	if (!await_runtime || !p_function.decl || !p_function.decl->has_await) {
+		return false;
+	}
+	// A value-returning call would lose its result when it suspends.
+	if (!p_function.decl->ret.names.empty()) {
+		const String ret = String::utf8(p_function.decl->ret.names[0].c_str());
+		if (ret != "nothing" && ret != "void" && ret != "null") {
+			return false;
+		}
+	}
+	// The per-frame pump needs a Node inside a SceneTree.
+	Node *node = Object::cast_to<Node>(owner);
+	if (!node || !node->is_inside_tree() || !node->get_tree()) {
+		return false;
+	}
+	return !_may_reenter();
+}
+
+void IjrInterpreterBridge::_start_cooperative(Ijr::FuncDecl *p_dispatch, const Function &p_function, const StringName &p_method, const std::vector<std::string> &p_argv) {
+	coop = std::make_unique<CoopCall>();
+	CoopCall *context = coop.get();
+	context->dispatch = p_dispatch;
+	context->debug_token = _next_debug_token();
+
+	context->output.print_handler = [](const std::string &p_text) {
+		print_line(_gs(p_text));
+	};
+	context->output.host_handler = [this, context](const std::string &p_op, const std::string &p_payload) {
+		context->input.push_line(_ss(_encode_bytes(_gs(_handle_host_op(p_op, p_payload)))));
+	};
+	context->output.return_handler = [context](const std::string &p_payload) {
+		context->returned = true;
+		context->result = p_payload;
+	};
+
+	_install_dispatch(p_dispatch);
+
+	// Only runs that can await get a host awaitable (see call()).
+	context->creates_awaitable = await_runtime && p_function.decl && p_function.decl->has_await;
+	if (context->creates_awaitable) {
+		HostAwaitRuntime::Slot slot;
+		slot.awaitable = interpreter->create_host_awaitable("__ijr_await");
+		MutexLock<Mutex> await_lock(await_runtime->mutex);
+		slot.generation = await_runtime->next_generation++;
+		await_runtime->stack.push_back(slot);
+	}
+
+	IjrDebugFrame frame;
+	frame.function = String(p_method);
+	frame.source = p_function.source_path;
+	frame.line = p_function.line;
+	frame.class_name = p_function.class_name;
+	frame.owner = owner;
+	frame.token = context->debug_token;
+	_debug_stack().push_back(frame);
+
+	Ijr::AwaitStep step = Ijr::AwaitStep::Completed;
+	{
+		IjrStreamGuard guard(&context->output, &context->input, context->errors.rdbuf());
+		step = interpreter->runCooperative(*program, p_argv);
+	}
+	if (step == Ijr::AwaitStep::Completed) {
+		_finish_coop();
+		return;
+	}
+	_connect_pump();
+}
+
+// One frame: poll the host source and advance the suspended run.
+void IjrInterpreterBridge::_pump_coop() {
+	if (!coop || !interpreter) {
+		return;
+	}
+	if (_interpreter_depth != 0) {
+		return; // an Ijr call is running; try again next frame
+	}
+	Ijr::AwaitStep step = Ijr::AwaitStep::NotReady;
+	{
+		MutexLock<Mutex> lock(_interpreter_mutex());
+		_interpreter_depth++;
+		{
+			IjrStreamGuard guard(&coop->output, &coop->input, coop->errors.rdbuf());
+			step = interpreter->stepAwait();
+		}
+		_interpreter_depth--;
+	}
+	if (step == Ijr::AwaitStep::Completed) {
+		_finish_coop();
+	}
+}
+
+void IjrInterpreterBridge::_finish_coop() {
+	if (!coop) {
+		return;
+	}
+	_disconnect_pump();
+	_uninstall_dispatch(coop->dispatch);
+	if (coop->creates_awaitable && await_runtime) {
+		MutexLock<Mutex> lock(await_runtime->mutex);
+		if (!await_runtime->stack.empty()) {
+			await_runtime->stack.pop_back();
+		}
+	}
+	Vector<IjrDebugFrame> &stack = _debug_stack();
+	for (int i = stack.size() - 1; i >= 0; i--) {
+		if (stack[i].token == coop->debug_token) {
+			stack.remove_at(i);
+			break;
+		}
+	}
+	const String errors = _gs(coop->errors.str());
+	coop.reset();
+	if (!errors.is_empty()) {
+		_report_errors(errors);
+	}
+	_drain_deferred();
+}
+
+void IjrInterpreterBridge::_connect_pump() {
+	if (coop_pump.is_valid()) {
+		return;
+	}
+	Node *node = Object::cast_to<Node>(owner);
+	if (!node || !node->is_inside_tree()) {
+		return;
+	}
+	SceneTree *tree = node->get_tree();
+	if (!tree) {
+		return;
+	}
+	coop_pump_tree = tree->get_instance_id();
+	coop_pump = Callable(memnew(IjrPumpCallable([this]() { _pump_coop(); }, owner->get_instance_id())));
+	tree->connect(StringName("process_frame"), coop_pump);
+}
+
+void IjrInterpreterBridge::_disconnect_pump() {
+	if (!coop_pump.is_valid()) {
+		coop_pump_tree = ObjectID();
+		return;
+	}
+	Object *object = ObjectDB::get_instance(coop_pump_tree);
+	SceneTree *tree = Object::cast_to<SceneTree>(object);
+	if (tree) {
+		tree->disconnect(StringName("process_frame"), coop_pump);
+	}
+	coop_pump = Callable();
+	coop_pump_tree = ObjectID();
+}
+
+// A call arrived while a cooperative run owns the interpreter: keep it for
+// after that run instead of resetting it (run() would abandon the await).
+void IjrInterpreterBridge::_defer_call(const StringName &p_method, const Variant **p_args, int p_argcount) {
+	if (deferred_calls.size() >= 64) {
+		WARN_PRINT(vformat("Ijr: dropping deferred call '%s' (too many while awaiting).", p_method));
+		return;
+	}
+	DeferredCall deferred;
+	deferred.method = p_method;
+	for (int i = 0; i < p_argcount; i++) {
+		deferred.args.push_back(*p_args[i]);
+	}
+	deferred_calls.push_back(std::move(deferred));
+}
+
+void IjrInterpreterBridge::_drain_deferred() {
+	if (deferred_calls.empty()) {
+		return;
+	}
+	std::vector<DeferredCall> calls;
+	calls.swap(deferred_calls);
+	for (DeferredCall &deferred : calls) {
+		if (coop) {
+			// A deferred call started a new cooperative run: the rest waits.
+			deferred_calls.push_back(std::move(deferred));
+			continue;
+		}
+		std::vector<const Variant *> argptrs;
+		argptrs.reserve(deferred.args.size());
+		for (const Variant &argument : deferred.args) {
+			argptrs.push_back(&argument);
+		}
+		Callable::CallError error;
+		call(deferred.method, argptrs.empty() ? nullptr : argptrs.data(), (int)argptrs.size(), error);
+	}
+}
+
+void IjrInterpreterBridge::_report_errors(const String &p_errors) {
+	if (p_errors.is_empty()) {
+		return;
+	}
+	IjrLanguage *language = IjrLanguage::get_singleton();
+	if (language) {
+		language->set_last_error(p_errors.strip_edges());
+	}
+	ERR_PRINT(p_errors.strip_edges());
 }
 
 void IjrInterpreterBridge::_set_property(Object *p_target, const StringName &p_name, const String &p_text) {
@@ -1926,6 +2248,25 @@ Variant IjrInterpreterBridge::call(const StringName &p_method, const Variant **p
 		return Variant();
 	}
 
+	if (coop) {
+		// A cooperative run owns the interpreter (it may be suspended at an
+		// await). Starting another run would abandon it, so queue this call
+		// and answer with a default now; _drain_deferred() runs it later.
+		_defer_call(p_method, p_args, p_argcount);
+		_interpreter_depth--;
+		return Variant();
+	}
+
+	const std::vector<std::string> argv = {
+		_ss(String::num_uint64((uint64_t)owner->get_instance_id())),
+	};
+	if (_can_cooperate(function)) {
+		// Host-driven run: an await may span Godot frames (see _pump_coop).
+		_start_cooperative(dispatch, function, p_method, argv);
+		_interpreter_depth--;
+		return Variant();
+	}
+
 	// Nested calls (engine_call on the owner) share the interpreter: its
 	// static fields hold the persistent script object, so state stays
 	// consistent across the whole call stack.
@@ -1979,9 +2320,6 @@ Variant IjrInterpreterBridge::call(const StringName &p_method, const Variant **p
 	std::ostringstream interpreter_errors;
 	{
 		IjrStreamGuard guard(&output, &input, interpreter_errors.rdbuf());
-		const std::vector<std::string> argv = {
-			_ss(String::num_uint64((uint64_t)owner->get_instance_id())),
-		};
 		interpreter->run(*program, argv);
 	}
 	_uninstall_dispatch(dispatch);
@@ -1993,14 +2331,7 @@ Variant IjrInterpreterBridge::call(const StringName &p_method, const Variant **p
 
 	_interpreter_depth--;
 
-	const String errors = _gs(interpreter_errors.str());
-	if (!errors.is_empty()) {
-		IjrLanguage *language = IjrLanguage::get_singleton();
-		if (language) {
-			language->set_last_error(errors.strip_edges());
-		}
-		ERR_PRINT(errors.strip_edges());
-	}
+	_report_errors(_gs(interpreter_errors.str()));
 
 	if (!returned) {
 		r_error.error = Callable::CallError::CALL_ERROR_INVALID_ARGUMENT;

@@ -115,12 +115,39 @@ private:
 	// and then moved in and out of the script's program around each run.
 	std::vector<std::unique_ptr<Ijr::FuncDecl>> dispatch_cache;
 	HashMap<StringName, Ijr::FuncDecl *> dispatch_index;
+	// How many active runs use each installed entry (a cooperative run keeps
+	// its entry installed while it is suspended, and nested calls may reuse it).
+	HashMap<Ijr::FuncDecl *, int> dispatch_refs;
+
+	// A cooperative (host-driven) run suspended on an await, if any.
+	struct CoopCall;
+	std::unique_ptr<CoopCall> coop;
+	Callable coop_pump;
+	ObjectID coop_pump_tree;
+
+	// Calls that arrived while a cooperative run owned the interpreter; the
+	// parent's driver has one run slot, so they run after it finishes.
+	struct DeferredCall {
+		StringName method;
+		Vector<Variant> args;
+	};
+	std::vector<DeferredCall> deferred_calls;
 
 	Ijr::FuncDecl *_get_dispatch(const StringName &p_key, const Function &p_function, int p_argcount);
 	void _install_dispatch(Ijr::FuncDecl *p_entry);
 	void _uninstall_dispatch(Ijr::FuncDecl *p_entry);
 	Variant::Type _signal_argument_type(const StringName &p_signal);
 	void _poll_host_source();
+	bool _may_reenter() const;
+	bool _can_cooperate(const Function &p_function) const;
+	void _start_cooperative(Ijr::FuncDecl *p_dispatch, const Function &p_function, const StringName &p_method, const std::vector<std::string> &p_argv);
+	void _pump_coop();
+	void _finish_coop();
+	void _connect_pump();
+	void _disconnect_pump();
+	void _defer_call(const StringName &p_method, const Variant **p_args, int p_argcount);
+	void _drain_deferred();
+	void _report_errors(const String &p_errors);
 	Object *_resolve_handle(const std::string &p_handle) const;
 	Variant _text_to_variant(const String &p_text, Variant::Type p_type) const;
 	void _set_property(Object *p_target, const StringName &p_name, const String &p_text);

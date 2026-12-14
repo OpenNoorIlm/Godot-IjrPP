@@ -9,8 +9,9 @@
 - **SCons**, **Python 3** and a C++17 compiler (the usual Godot build
   requirements), plus the platform dependencies of a Godot editor build.
 
-Tested with Godot `f2547cfeea` (4.9.dev) and Ijr++ `0.9.0` (`fc17f2f`,
-interpreter ABI 4 with host awaitable hooks).
+Tested with Godot `f2547cfeea` (4.9.dev) and Ijr++ `0.9.0` (`b8962bc`:
+interpreter with host awaitable hooks and the cooperative driver
+`runCooperative`/`stepAwait`/`resume`).
 
 ## Checkout layout
 
@@ -72,7 +73,7 @@ frames.
 | --- | --- | --- |
 | `await_test.tscn` | `res://await_test.tscn` | `await await_signal(...)` resumes with the signal value and keeps member state; `await_signal_cb` callback runs in a later frame |
 | `property_test.tscn` | `res://property_test.tscn` | indexed `Object.get_indexed/set_indexed` on `array[int]`/`array[Vector2]`, and a `Tween` animating `items:2` |
-| `cross_frame.tscn` | `res://cross_frame.tscn` | **expected to show the limit**: awaiting a signal emitted by `_process` hits the interpreter's 10M-turn guard, then `_process` runs |
+| `cross_frame.tscn` | `res://cross_frame.tscn` | cross-frame `await <signal>`: the awaiting script suspends, the main loop continues, and the per-frame pump resumes it (`cross: PASS resumed with 2`). The emitter is a separate node because the awaiting script must not be re-entered while suspended. |
 | `net_server.tscn` + `net_client.tscn` | see below | ENet RPC in both directions, vector/quaternion/object arguments |
 | `tool_scene.tscn` | `--editor ... res://tool_scene.tscn --quit-after 120` | `@tool` script runs in the editor (`TOOL: _ready ...`) |
 | `error_scene.tscn` | `--editor ... res://error_scene.tscn --quit-after 120` | a broken `@tool` script is reported as `SCRIPT ERROR: Parse Error: ...` |
@@ -101,13 +102,31 @@ bin/godot.linuxbsd.editor.x86_64 --headless --editor --path modules/ijr/test_pro
   the parent `src/` root, so the module includes them as
   `"lexer/lexer.hpp"`, `"parser/parser.hpp"`, `"interp/interp.hpp"`, ...
 - An interpreter with the host awaitable hooks (`create_host_awaitable`,
-  `add_host_source`, `HostAwaitable`, `HostValue`, `HostSourceFn`) for `await`.
+  `add_host_source`, `HostAwaitable`, `HostValue`, `HostSourceFn`) and the
+  cooperative driver (`runCooperative`, `stepAwait`, `resume`, `AwaitStep`,
+  `exitCode`, `errorMessage`) for `await`.
 - **Exceptions enabled** for these sources: the SCsub removes
   `-fno-exceptions` (Godot builds with it by default) because Ijr++ reports
   errors with C++ exceptions. They are caught inside `IjrScript::reload()` and
   never cross the module boundary.
 - No prebuilt Ijr++ library: the module compiles the sources itself, so a
   parent-repo update just needs a re-run of `scons`.
+
+## Current status
+
+Checked against Ijr++ `b8962bc` and Godot `f2547cfeea`:
+
+- Passing: the main test project, `await_test`, `property_test`,
+  `cross_frame` (cross-frame await resumes from a later frame), the ENet pair,
+  and the editor `@tool` / error-reporting scenes.
+- Cooperative await is used only when the call cannot be re-entered: a
+  void-returning function containing `await`, on a `Node` inside a tree, in a
+  script with no other engine entry points (`_process`, `_get`, ...). The
+  parent driver has one run slot per interpreter, so nested calls during a
+  pending await are deferred and other scripts keep the blocking driver.
+- Binding scope: one `Ijr::Interpreter`, `HostAwaitRuntime` and host source per
+  script instance; within one instance the global `__ijr_await` binding is
+  shared by nested async runs (no per-run binding API).
 
 ## Packaging notes
 

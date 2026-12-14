@@ -1,22 +1,27 @@
 ` @extends Node
-` Limitation probe: awaiting a signal that Godot emits in a later frame.
-` The interpreter blocks the calling thread inside driveAwait(), so _process
-` (and therefore the main loop) cannot run while the await is pending: the
-` interpreter hits its 10M-turn guard before the signal could ever arrive.
+` Cross-frame await test.
+`
+` Expected output once the cooperative driver is wired:
+`   cross: before awaiting 'later' (expect a resume in a later frame)
+`   cross: _process frame 1
+`   cross: _process frame 2
+`   cross: PASS resumed with 2
+`
+` _ready suspends at the await; the bridge returns to the Godot main loop, the
+` Emitter child emits `later(2)` from its _process in a later frame, and the
+` per-frame pump resumes this run with the value.
+`
+` The awaiting script must not be re-entered while suspended: the parent's
+` cooperative driver has one run slot per interpreter, so a script with other
+` engine entry points (its own _process, _get, ...) keeps the blocking driver.
 
 class CrossFrame:
-    signal later: int
-    Public int frames = 0
+    Public bool resumed = false
 
     Public func _ready(child: self) -> nothing:
-        printl("cross: before awaiting a signal emitted by _process")
-        value := await await_signal(owner_id(), "later")
-        printl("cross: resumed with " + str(value))
-
-    Public func _process(child: self, float(delta)) -> nothing:
-        self.frames = self.frames + 1
-        printl("cross: _process frame " + str(self.frames))
-        if (self.frames == 2):
-            emit later(2)
-        if (self.frames >= 3):
-            engine_call_on(engine_call("get_tree"), "quit")
+        printl("cross: before awaiting 'later' (expect a resume in a later frame)")
+        emitter := engine_call1("get_node", "Emitter")
+        value := await await_signal(emitter, "later")
+        self.resumed = true
+        printl("cross: PASS resumed with " + str(value))
+        engine_call_on(engine_call("get_tree"), "quit")
