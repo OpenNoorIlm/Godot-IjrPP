@@ -163,8 +163,9 @@ Injected into every script:
 
 `print`/`printl` go to Godot's output. `int`, `float`, `bool`, `str` and `null`
 cross the boundary directly; Godot objects cross as string instance-id
-handles. Text travels as byte codes over a length-prefixed protocol, so
-multiline strings survive in both directions.
+handles. Text travels length-tagged over the stream protocol (literal for
+single-line, byte-coded for multiline), so multiline strings survive in both
+directions.
 
 ## Vector-like values
 
@@ -256,13 +257,14 @@ cheap wins matter in practice: single-argument helpers use `__ijr_host1()`
 are tagged `=` when they are a single line, so the prelude returns them without
 the per-byte decode loop. Measured on `bench_test.tscn` (20000 property reads)
 this takes the individual-read path from roughly 1360 ms to roughly 200 ms. On
-`bench_calls_test.tscn`, 5000 signal emissions drop from roughly 420 ms to
-250 ms and 5000 re-entrant calls with string arguments from roughly 1050 ms to
-720 ms. `engine_get_many()` batches several reads into one host call; it helps
-when each read is expensive but does not beat the lean single-call path for
-cheap properties. Re-entrant calls are dominated by the parent interpreter
-re-indexing the program for every nested run, which the module cannot avoid
-without a parent API change.
+`bench_calls_test.tscn`, a same-session A/B shows 5000 signal emissions dropping
+from roughly 565 ms to 390 ms and 5000 re-entrant calls with string arguments
+from roughly 1390 ms to 1160 ms (~1.45x and ~1.2x; absolute times vary with CPU
+frequency scaling). `engine_get_many()` batches several reads into one host
+call; it helps when each read is expensive but does not beat the lean
+single-call path for cheap properties. Re-entrant calls are dominated by the
+parent interpreter re-indexing the program for every nested run, which the
+module cannot avoid without a parent API change (see below).
 
 ## Building and testing
 
@@ -556,3 +558,19 @@ multi-run/scoped-binding API (`CoopRun` handles, `CoopRun::bindAwaitable`,
    `node.call_async(...)`) and the pollable/awaitable `call_future(...)` handle,
    so callers can opt into either style; a truly synchronous return would still
    need a parent-side async calling convention.
+3. **Call into an already-indexed program** (re-entrant call cost): every
+   `Interpreter::run()` and `Interpreter::runCooperative()` calls the private
+   `InterpImpl::index(prog)`, which rebuilds the function map. Nested
+   Ijr -> engine -> Ijr callbacks (signals, `engine_call_on` into the same
+   script) therefore re-index on every hop. A parent API such as
+
+   ```cpp
+   // Index once, then call functions without re-indexing. The run keeps the
+   // index of the run around it; `function` must exist in that program.
+   CoopRun Interpreter::callInRun(CoopRun& p_run, const std::string& p_function,
+                                  const std::vector<std::string>& p_args = {});
+   ```
+
+   (or a public `index(Program&)` plus a call entry point) would let the module
+   reuse the outer run's index. Measured cost today: 5000 re-entrant calls with
+   string arguments take ~720 ms, dominated by that re-index.

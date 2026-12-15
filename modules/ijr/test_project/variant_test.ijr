@@ -42,6 +42,9 @@ class VariantTest:
     Public func vec_x(child: self, Dyn(value)) -> str:
         return str(value.x)
 
+    Public func text_size(child: self, str(text)) -> str:
+        return str(text.size())
+
     ` ---- Callable target ----
     Public func on_ping(child: self, int(value)) -> int:
         return value + 1
@@ -234,6 +237,15 @@ class VariantTest:
         parsed_json := __ijr_dict(engine_call_on(j, "get_data"))
         mixed := __ijr_parse_array(dict_get(parsed_json, "k"))
         self.check("marked array string comma", str(mixed.size()), "2")
+
+        ` ===== multiline strings survive the line-based protocol =====
+        multi := "line one
+line two"
+        f = call_future("text_size", multi)
+        self.check("multiline arg", future_result(f), str(multi.size()))
+        engine_set_on(font, "font_names", "[" + q + multi + q + "]")
+        mnames := __ijr_parse_str_array(engine_get_on(font, "font_names"))
+        self.check("packed multiline", str(mnames[0].size() == multi.size()), "true")
 
         engine_call_on(line, "free")
         engine_call_on(code, "free")

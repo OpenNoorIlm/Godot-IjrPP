@@ -1294,12 +1294,45 @@ func __ijr_body(text: str, prefix: str) -> str:
     return body
 
 ` ==== array and handle parsing ====
+` Decode the C escapes Godot uses when it stringifies a String.
+func __ijr_unescape(text: str) -> str:
+    result := ""
+    for (int i = 0; i < text.size(); i++):
+        code := int(text[i])
+        if (code == 92 and i + 1 < text.size()):
+            i = i + 1
+            next := int(text[i])
+            if (next == 110):
+                result.push_back(10)
+            if (next == 116):
+                result.push_back(9)
+            if (next == 114):
+                result.push_back(13)
+            if (next == 98):
+                result.push_back(8)
+            if (next == 102):
+                result.push_back(12)
+            if (next == 118):
+                result.push_back(11)
+            if (next == 97):
+                result.push_back(7)
+            if (next == 34):
+                result.push_back(34)
+            if (next == 92):
+                result.push_back(92)
+            if (next != 110 and next != 116 and next != 114 and next != 98 and next != 102 and next != 118 and next != 97 and next != 34 and next != 92):
+                result.push_back(92)
+                result.push_back(next)
+        else:
+            result.push_back(code)
+    return result
+
 func __ijr_unquote(text: str) -> str:
     t := __ijr_trim(text)
     if (t.size() >= 2):
         if (int(t[0]) == 34 and int(t[t.size() - 1]) == 34):
             t = t.substr(1, t.size() - 2)
-    return t
+    return __ijr_unescape(t)
 
 ` Top-level elements of `[a, b, [c, d]]` (quotes and nesting respected).
 ` A leading `::array::` marker (opaque element types) is accepted.
@@ -2218,7 +2251,50 @@ static String _unquote_text(const String &p_text) {
 	if (text.length() >= 2 && text.begins_with("\"") && text.ends_with("\"")) {
 		text = text.substr(1, text.length() - 2);
 	}
-	return text.replace("\\\"", "\"").replace("\\\\", "\\");
+	// Godot stringifies strings with C escapes (c_escape), so decode them.
+	String out;
+	for (int i = 0; i < text.length(); i++) {
+		const char32_t c = text[i];
+		if (c != '\\' || i + 1 >= text.length()) {
+			out += c;
+			continue;
+		}
+		const char32_t next = text[++i];
+		switch (next) {
+			case 'n':
+				out += '\n';
+				break;
+			case 't':
+				out += '\t';
+				break;
+			case 'r':
+				out += '\r';
+				break;
+			case 'b':
+				out += '\b';
+				break;
+			case 'f':
+				out += '\f';
+				break;
+			case 'v':
+				out += '\v';
+				break;
+			case 'a':
+				out += '\a';
+				break;
+			case '"':
+				out += '"';
+				break;
+			case '\\':
+				out += '\\';
+				break;
+			default:
+				out += '\\';
+				out += next;
+				break;
+		}
+	}
+	return out;
 }
 
 // Text from Ijr -> Variant, converted to the declared type when known.
