@@ -30,6 +30,10 @@ class VariantTest:
     Public func dict_size_of(child: self, Dictionary(d)) -> str:
         return str(dict_size(d))
 
+    ` ---- declared PackedVector4Array parameter ----
+    Public func vec4_probe(child: self, PackedVector4Array(values)) -> str:
+        return str(values.size()) + ":" + str(values[1].w)
+
     ` ---- Callable target ----
     Public func on_ping(child: self, int(value)) -> int:
         return value + 1
@@ -148,6 +152,51 @@ class VariantTest:
         self.check("int key addressable", str(dict_get(di, key_texts[0]).size() > 0), "true")
         dict_erase_int_key(di, 3)
         self.check("int key erased", str(dict_has_int_key(di, 3)), "false")
+
+        ` ===== StringName keys are tagged distinctly =====
+        ds := dict_new()
+        dict_set(ds, "::strname::skey", "sv")
+        sn_keys := dict_keys(ds)
+        self.check("strname key tagged", str(sn_keys[0].find("::strname::") == 0), "true")
+        self.check("strname key addressable", dict_get(ds, sn_keys[0]), "sv")
+
+        ` ===== deeply nested opaque arrays =====
+        nested := "::array::[" + pl_text + "]"
+        engine_call_on2(owner_id(), "set_meta", "nested", nested)
+        outer := __ijr_parse_array(engine_call_on2(owner_id(), "get_meta", "nested", "null"))
+        inner := __ijr_parse_array(outer[0])
+        self.check("nested array depth", str(inner.size() == entries.size()), "true")
+        ` Four more levels: the marker is recursive, not depth-limited.
+        deep := pl_text
+        for (int i = 0; i < 4; i++):
+            deep = "::array::[" + deep + "]"
+        engine_call_on2(owner_id(), "set_meta", "deep", deep)
+        back_deep := engine_call_on2(owner_id(), "get_meta", "deep", "null")
+        for (int i = 0; i < 4; i++):
+            back_deep = __ijr_parse_array(back_deep)[0]
+        self.check("deep nested array", str(__ijr_parse_array(back_deep).size() == entries.size()), "true")
+
+        ` ===== dict_set with structured values =====
+        dv := dict_new()
+        dict_set(dv, "vec", str(vec2("(1, 2)")))
+        self.check("dict set vec", dict_get(dv, "vec"), "(1.0, 2.0)")
+        nested_dict := dict_new()
+        dict_set(nested_dict, "n", vint(9))
+        dict_set(dv, "nested", str(nested_dict))
+        self.check("dict set nested", str(dict_get_int(__ijr_dict(dict_get(dv, "nested")), "n")), "9")
+
+        ` ===== dict_values keeps values containing commas intact =====
+        dc := dict_new()
+        dict_set(dc, "k", "a, b")
+        dc_values := dict_values(dc)
+        self.check("dict value with comma", str(dc_values.size()) + ":" + dc_values[0], "1:a, b")
+        self.check("empty dict keys", str(dict_keys(dict_new()).size()), "0")
+
+        ` ===== Vec4 and PackedVector4Array =====
+        v4 := vec4("Vec4(w=4, x=1, y=2, z=3)")
+        self.check("vec4 named fields", str(v4.x) + "," + str(v4.w), "1.000000,4.000000")
+        f = call_future("vec4_probe", "[(1, 2, 3, 4), (5, 6, 7, 8)]")
+        self.check("packed vec4", future_result(f), "2:8.000000")
 
         engine_call_on(line, "free")
         engine_call_on(code, "free")

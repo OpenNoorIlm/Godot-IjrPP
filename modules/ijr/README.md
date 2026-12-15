@@ -158,7 +158,7 @@ Injected into every script:
 | `__ijr_parse_str_array/int/float(text)` | convert packed-array text to an Ijr array |
 | `call_async(method, callback, args...)` | run a method asynchronously; the callback gets its return value when it completes |
 | `call_future(method, args...)` | run a method asynchronously; returns a handle to poll (`future_done`/`future_result`) or `await` (`await_future`) |
-| `vec2(text)` / `vec3(text)` / `color(text)` | parse engine text into a vector object |
+| `vec2(text)` / `vec3(text)` / `vec4(text)` / `color(text)` | parse engine text into a vector object |
 | `engine_vec2(name)` / `engine_vec3(name)` / `engine_color(name)` | typed engine reads |
 
 `print`/`printl` go to Godot's output. `int`, `float`, `bool`, `str` and `null`
@@ -169,7 +169,8 @@ multiline strings survive in both directions.
 ## Vector-like values
 
 The interpreter has no Vector2/Vector3/Color/... value kind, so the module's
-prelude defines the classes `Vec2(x, y)`, `Vec3(x, y, z)`, `Color(r, g, b, a)`,
+prelude defines the classes `Vec2(x, y)`, `Vec3(x, y, z)`, `Vec4(x, y, z, w)`,
+`Color(r, g, b, a)`,
 `Rect2(x, y, w, h)`, `Transform2D(x_axis, y_axis, origin)`,
 `Transform3D(x_axis, y_axis, z_axis, origin)`, `AABB(position, size)`,
 `Quaternion(x, y, z, w)`, `Basis(x_axis, y_axis, z_axis)`, `Plane(normal, d)`
@@ -184,7 +185,7 @@ They are used everywhere a Godot built-in value crosses the boundary:
   `rect2()`/`transform2d()`/`transform3d()`/`aabb()` (or the typed
   `engine_vec2()`/... readers).
 
-The names `Vec2`, `Vec3`, `Color`, `Rect2`, `Transform2D`, `Transform3D`,
+The names `Vec2`, `Vec3`, `Vec4`, `Color`, `Rect2`, `Transform2D`, `Transform3D`,
 `AABB`, `Quaternion`, `Basis`, `Plane` and `Projection` are reserved by the
 module.
 
@@ -211,15 +212,16 @@ handle from its text form (also done automatically for declared
 Packed arrays cross as Ijr arrays: `PackedStringArray` as `array[str]`,
 `PackedInt32Array`/`PackedInt64Array`/`PackedByteArray` as `array[int]`,
 `PackedFloat32Array`/`PackedFloat64Array` as `array[float]`,
-`PackedVector2Array` as `array[Vec2]`, `PackedVector3Array` as `array[Vec3]`
-and `PackedColorArray` as `array[Color]`. The `__ijr_parse_*_array` helpers
-convert the text form.
+`PackedVector2Array` as `array[Vec2]`, `PackedVector3Array` as `array[Vec3]`,
+`PackedVector4Array` as `array[Vec4]` and `PackedColorArray` as
+`array[Color]`. The `__ijr_parse_*_array` helpers convert the text form.
 
 An Array that contains `Dictionary`/`Callable`/`RID` values is prefixed with
 `::array::` and its elements are converted individually:
-`::array::[Dict(handle=3), ...]`. Plain arrays keep their historical
-`[a, b]` text. `__ijr_parse_array` accepts the marker, and a marked array
-passed to an untyped engine parameter becomes a real Godot Array.
+`::array::[Dict(handle=3), ...]`. The marker is recursive (nested arrays keep
+their own marker as needed). Plain arrays keep their historical `[a, b]` text.
+`__ijr_parse_array` accepts the marker, and a marked array passed to an untyped
+engine parameter becomes a real Godot Array.
 
 An untyped (`Dyn`/`Any`/`Variant`) parameter keeps the runtime type of a
 scalar argument: int, float, bool and null arrive as themselves and strings
@@ -498,9 +500,11 @@ listed as locals.
 - Godot class and pointer members stay Ijr-only (not script properties).
 - `Dictionary`, `Callable` and `RID` cross as handles; an Array that contains
   them uses the `::array::` marker and per-element conversion.
-- Dictionary keys are converted from typed text (int keys work); values passed
-  to `dict_set` are text unless wrapped with `vint`/`vfloat`/`vbool`/`vstr`/
-  `vnull` or a handle.
+- Dictionary keys are converted from typed text (int and StringName keys
+  work); values passed to `dict_set` are text unless wrapped with
+  `vint`/`vfloat`/`vbool`/`vstr`/`vnull` or a handle. `dict_keys()` and
+  `dict_values()` use a length-prefixed encoding, so values containing commas
+  or brackets stay intact.
 - An untyped engine argument coming from Ijr is inferred for structured object
   text, but bare numbers/booleans/strings stay ambiguous and need
   `vint`/`vfloat`/`vbool`/`vstr`/`vnull`; the reverse direction (engine -> Ijr)

@@ -219,6 +219,9 @@ static String _arg_expression(const Ijr::TypeNode &p_type) {
 	if (name == "PackedColorArray") {
 		return "__ijr_parse_color_array(__ijr_next_arg())";
 	}
+	if (name == "PackedVector4Array") {
+		return "__ijr_parse_vec4_array(__ijr_next_arg())";
+	}
 	if (name == "Dyn" || name == "Any" || name == "Variant") {
 		return "__ijr_variant(__ijr_next_arg())";
 	}
@@ -1006,6 +1009,12 @@ class Vec3:
     Public float y = 0.0
     Public float z = 0.0
 
+class Vec4:
+    Public float x = 0.0
+    Public float y = 0.0
+    Public float z = 0.0
+    Public float w = 0.0
+
 class Color:
     Public float r = 0.0
     Public float g = 0.0
@@ -1322,6 +1331,26 @@ func __ijr_parse_color_array(text: str) -> array[Color]:
         items.push_back(color(parts[i]))
     return items
 
+func __ijr_parse_vec4_array(text: str) -> array[Vec4]:
+    parts := __ijr_parse_array(text)
+    items := []
+    for (int i = 0; i < parts.size(); i++):
+        items.push_back(vec4(parts[i]))
+    return items
+
+` Decode `<len>:<bytes>` fields (the inverse of __ijr_fields).
+func __ijr_parse_fields(text: str) -> array[str]:
+    items := []
+    pos := 0
+    while (pos < text.size()):
+        colon := text.find(":", pos)
+        if (colon < 0):
+            break
+        count := int(text.substr(pos, colon - pos))
+        items.push_back(text.substr(colon + 1, count))
+        pos = colon + 1 + count
+    return items
+
 ` Extract the number from `Type(handle=N)` (a bare number is accepted too).
 func __ijr_handle(text: str) -> str:
     t := __ijr_trim(text)
@@ -1363,6 +1392,8 @@ func __ijr_variant(text: str) -> Dyn:
         return text.substr(8, text.size() - 8) == "true"
     if (text.find("::str::") == 0):
         return text.substr(7, text.size() - 7)
+    if (text.find("::strname::") == 0):
+        return text.substr(11, text.size() - 11)
     if (text == "::null::"):
         return null
     if (text.find("::array::") == 0):
@@ -1397,10 +1428,10 @@ func dict_has(d: Dict, key: str) -> bool:
     return __ijr_host("dict_has", __ijr_fields([d.handle, key])) == "true"
 
 func dict_keys(d: Dict) -> array[str]:
-    return __ijr_parse_str_array(__ijr_host("dict_keys", __ijr_fields([d.handle])))
+    return __ijr_parse_fields(__ijr_host("dict_keys", __ijr_fields([d.handle])))
 
 func dict_values(d: Dict) -> array[str]:
-    return __ijr_parse_str_array(__ijr_host("dict_values", __ijr_fields([d.handle])))
+    return __ijr_parse_fields(__ijr_host("dict_values", __ijr_fields([d.handle])))
 
 func dict_size(d: Dict) -> int:
     return int(__ijr_host("dict_size", __ijr_fields([d.handle])))
@@ -1461,6 +1492,29 @@ func vec3(text: str) -> Vec3:
         v.y = __ijr_number(parts[1])
     if (parts.size() > 2):
         v.z = __ijr_number(parts[2])
+    return v
+
+func vec4(text: str) -> Vec4:
+    parts := __ijr_split(__ijr_body(text, "Vec4("), 44)
+    v := Vec4()
+    for (int i = 0; i < parts.size(); i++):
+        part := __ijr_trim(parts[i])
+        eq := part.find("=")
+        key := ""
+        number := 0.0
+        if (eq >= 0):
+            key = part.substr(0, eq)
+            number = float(part.substr(eq + 1, part.size() - eq - 1))
+        else:
+            number = float(part)
+        if (key == "x" or (key == "" and i == 0)):
+            v.x = number
+        if (key == "y" or (key == "" and i == 1)):
+            v.y = number
+        if (key == "z" or (key == "" and i == 2)):
+            v.z = number
+        if (key == "w" or (key == "" and i == 3)):
+            v.w = number
     return v
 
 func color(text: str) -> Color:
@@ -1798,6 +1852,11 @@ static Variant _parse_builtin_text(const String &p_text, Variant::Type p_type) {
 			return Vector2(at(0), at(1));
 		case Variant::VECTOR3:
 			return Vector3(at(0), at(1), at(2));
+		case Variant::VECTOR4:
+			if (p_text.contains("x=")) {
+				return Vector4(_named_number(p_text, "x"), _named_number(p_text, "y"), _named_number(p_text, "z"), _named_number(p_text, "w"));
+			}
+			return Vector4(at(0), at(1), at(2), at(3));
 		case Variant::COLOR:
 			return _parse_color(p_text);
 		case Variant::RECT2: {
@@ -1983,7 +2042,7 @@ String IjrInterpreterBridge::_variant_to_text_typed(const Variant &p_value) {
 		case Variant::STRING:
 			return "::str::" + String(p_value);
 		case Variant::STRING_NAME:
-			return "::str::" + String(p_value);
+			return "::strname::" + String(p_value);
 		default:
 			return _variant_to_text(p_value);
 	}
@@ -2073,6 +2132,9 @@ Variant IjrInterpreterBridge::_text_to_variant(const String &p_text, Variant::Ty
 			}
 			if (p_text.begins_with("::str::")) {
 				return p_text.substr(7);
+			}
+			if (p_text.begins_with("::strname::")) {
+				return StringName(p_text.substr(11));
 			}
 			if (p_text == "::null::") {
 				return Variant();
@@ -2171,6 +2233,13 @@ Variant IjrInterpreterBridge::_text_to_variant(const String &p_text, Variant::Ty
 			PackedColorArray out;
 			for (const String &part : _split_text_elements(p_text)) {
 				out.push_back(_parse_builtin_text(part, Variant::COLOR));
+			}
+			return out;
+		}
+		case Variant::PACKED_VECTOR4_ARRAY: {
+			PackedVector4Array out;
+			for (const String &part : _split_text_elements(p_text)) {
+				out.push_back(_parse_builtin_text(part, Variant::VECTOR4));
 			}
 			return out;
 		}
@@ -2966,25 +3035,24 @@ std::string IjrInterpreterBridge::_handle_host_op(const std::string &p_op, const
 	if (p_op == "dict_keys" || p_op == "dict_values") {
 		const Variant *handle = fields.empty() ? nullptr : _value_handle(_gs(fields[0]));
 		if (!handle || handle->get_type() != Variant::DICTIONARY) {
-			return "[]";
+			return "";
 		}
 		const Dictionary dict = *handle;
-		String out = "[";
-		bool first = true;
+		// Length-prefixed fields (`<len>:<bytes>`), so keys/values containing
+		// commas, brackets or quotes survive intact.
+		String out;
 		for (const KeyValue<Variant, Variant> &entry : dict) {
-			if (!first) {
-				out += ", ";
-			}
-			first = false;
+			String text;
 			if (p_op == "dict_keys") {
 				// String keys stay plain; other key types get their typed text
 				// marker so they can be passed back to dict_get/set/has.
-				out += entry.key.get_type() == Variant::STRING ? String(entry.key) : _variant_to_text_typed(entry.key);
+				text = entry.key.get_type() == Variant::STRING ? String(entry.key) : _variant_to_text_typed(entry.key);
 			} else {
-				out += _variant_to_text(entry.value);
+				text = _variant_to_text(entry.value);
 			}
+			out += itos((int64_t)text.utf8().length()) + ":" + text;
 		}
-		return _ss(out + "]");
+		return _ss(out);
 	}
 	if (p_op == "make_callable") {
 		if (fields.size() < 2) {
