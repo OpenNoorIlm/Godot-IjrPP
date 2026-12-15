@@ -35,6 +35,7 @@
 
 #include "core/core_constants.h"
 #include "core/io/file_access.h"
+#include "core/io/resource_saver.h"
 #include "core/object/class_db.h"
 #include "core/os/os.h"
 #include "scene/main/multiplayer_api.h"
@@ -1629,4 +1630,36 @@ String ResourceFormatLoaderIjr::get_resource_type(const String &p_path) const {
 		return "IjrScript";
 	}
 	return String();
+}
+
+// ============================================================================
+//  ResourceFormatSaverIjr
+// ============================================================================
+
+Error ResourceFormatSaverIjr::save(const Ref<Resource> &p_resource, const String &p_path, uint32_t p_flags) {
+	Ref<IjrScript> script = p_resource;
+	if (script.is_null()) {
+		return ERR_INVALID_PARAMETER;
+	}
+	Ref<FileAccess> file = FileAccess::open(p_path, FileAccess::WRITE);
+	if (file.is_null()) {
+		ERR_PRINT(vformat("Cannot open '%s' for writing.", p_path));
+		return FileAccess::get_open_error();
+	}
+	file->store_string(script->get_source_code());
+	file->close();
+	if (p_flags & ResourceSaver::FLAG_CHANGE_PATH) {
+		script->set_path(p_path);
+	}
+	return OK;
+}
+
+void ResourceFormatSaverIjr::get_recognized_extensions(const Ref<Resource> &p_resource, List<String> *p_extensions) const {
+	if (recognize(p_resource)) {
+		p_extensions->push_back("ijr");
+	}
+}
+
+bool ResourceFormatSaverIjr::recognize(const Ref<Resource> &p_resource) const {
+	return p_resource.is_valid() && Object::cast_to<IjrScript>(p_resource.ptr()) != nullptr;
 }

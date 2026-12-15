@@ -102,6 +102,11 @@ class Player:
 Free-function scripts keep working without a class (`func _ready() -> nothing:`
 at the top level), but then there is no `self` and no persistent member storage.
 
+`.ijr` files are `IjrScript` resources: `ResourceFormatLoaderIjr` loads them and
+`ResourceFormatSaverIjr` saves them, so the editor's create-script dialog and
+"save as" work and a new script can be created, opened and validated through the
+normal editor path.
+
 ` @tool` follows the same rule as GDScript: in the editor only tool scripts get
 a live instance (`IjrScript::can_instantiate()` is
 `valid && (tool || scripting_enabled)`); other scripts get a placeholder, so
@@ -374,6 +379,11 @@ Expected output:
 
 Godot RPCs have no native return value, so a reply is a second RPC to the
 caller's peer id - the pattern the test uses.
+
+An RPC to a method that is missing or not marked `@rpc` is reported as
+`Unable to get the RPC configuration for the function "..."` and dropped; the
+script keeps running (the ENet client exercises this with
+`rpc_id(1, "definitely_missing")`).
 
 ## Debugging
 

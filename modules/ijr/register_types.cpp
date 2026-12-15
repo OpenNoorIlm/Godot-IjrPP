@@ -33,10 +33,12 @@
 #include "ijr_script.h"
 
 #include "core/io/resource_loader.h"
+#include "core/io/resource_saver.h"
 #include "core/object/class_db.h"
 
 static IjrLanguage *script_language_ijr = nullptr;
 static Ref<ResourceFormatLoaderIjr> resource_loader_ijr;
+static Ref<ResourceFormatSaverIjr> resource_saver_ijr;
 
 // Godot 4 modules hook into the generated `register_module_types.gen.cpp` through
 // these two functions (the Godot 3 `REGISTER_MODULE_INITIALIZER` macro no longer exists).
@@ -47,17 +49,25 @@ void initialize_ijr_module(ModuleInitializationLevel p_level) {
 
 	GDREGISTER_CLASS(IjrScript);
 
-	script_language_ijr = memnew(IjrLanguage);
-	ScriptServer::register_language(script_language_ijr);
-
+	// Register the loader/saver before the language: IjrLanguage::init() runs
+	// the editor self-test, which saves a template through ResourceSaver.
 	resource_loader_ijr.instantiate();
 	ResourceLoader::add_resource_format_loader(resource_loader_ijr);
+
+	resource_saver_ijr.instantiate();
+	ResourceSaver::add_resource_format_saver(resource_saver_ijr);
+
+	script_language_ijr = memnew(IjrLanguage);
+	ScriptServer::register_language(script_language_ijr);
 }
 
 void uninitialize_ijr_module(ModuleInitializationLevel p_level) {
 	if (p_level != MODULE_INITIALIZATION_LEVEL_SERVERS) {
 		return;
 	}
+
+	ResourceSaver::remove_resource_format_saver(resource_saver_ijr);
+	resource_saver_ijr.unref();
 
 	ResourceLoader::remove_resource_format_loader(resource_loader_ijr);
 	resource_loader_ijr.unref();

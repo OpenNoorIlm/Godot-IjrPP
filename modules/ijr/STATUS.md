@@ -18,6 +18,7 @@ patch in [CORE_CHANGES.md](CORE_CHANGES.md).
 | Area | Status | Evidence | Notes |
 | --- | --- | --- | --- |
 | Script loading and validation | **Complete** | `error_scene.tscn`: `SCRIPT ERROR: Parse Error: expected : at line 7 / at: IjrScript::reload (res://broken_tool.ijr:7)` | `.ijr` loads through `ResourceFormatLoaderIjr`; the real Ijr lexer, parser and semantic checker validate it. |
+| Script creation and saving | **Complete** | selftest: `create: ResourceSaver saves the template (0)`, `create: saved script loads back`, `create: completion works on the new script`, `create: @tool script registers in editor mode`, `create: non-tool script is a placeholder in editor mode` | `ResourceFormatSaverIjr` writes the source back to `.ijr`; this is the create-script dialog path (`make_template` -> `ResourceSaver::save`). |
 | Script execution | **Complete** | main project runs with 0 errors/warnings | Generated dispatch entry per (function, argument count), stream protocol, parent interpreter. |
 | Classes, `self`, statics | **Complete** | `player_class.ijr`: `Extra.boost() = 6`, `MODE_IDLE/RUN` enum hint, `self` members | Class fields persist; static fields/constants; `__ijr_self_<Class>()` accessors. |
 | Multi-class files | **Complete** | `player_class.ijr` defines `Player` and `Extra`; `Extra.boost() = 6 bonus=5` | Every class gets its own persistent object. |
@@ -25,7 +26,7 @@ patch in [CORE_CHANGES.md](CORE_CHANGES.md).
 | Property getters/setters | **Complete** | `_get extra before set: '0'` / `after set: '7'`, `dynamic_hp value: 8` | `_get`/`_set` fallbacks and `_get_property_list()` extra properties. |
 | Indexed array properties (Tween/animation) | **Complete** | `property_test.tscn`: `get items:1 -> 20`, `tween done items=[10, 55, 99] frames=29` | Needs the core `Variant::get_named/set_named` Array fallback; `array[int]` and `array[Vector2]` tested. |
 | Signals | **Complete** | `signal ticked(3) received`, `awaited ticked(3) resumed` | Signal fields are real Godot signals; `emit`, `connect`, `await_signal`. |
-| RPC - outbound, typed args | **Complete** | ENet pair: `server sync_state pos=3,4 rot.w=1 who handle=...` | `@rpc` config dictionary matches GDScript; Vector2/Quaternion/object arguments converted to declared types. |
+| RPC - outbound, typed args | **Complete** | ENet pair: `server sync_state pos=3,4 rot.w=1 who handle=...`; missing target: `Unable to get the RPC configuration for the function "definitely_missing"` then the client continues | `@rpc` config dictionary matches GDScript; Vector2/Quaternion/object arguments converted to declared types; a bad RPC target is a clean error, not a crash. |
 | RPC - return direction (reply) | **Complete** | ENet pair: `client state_reply pos=1.5,2.5 rot.w=0.707107 who=...` | Godot RPCs have no native return value, so the reply is a second RPC to the caller's peer id. |
 | Await - signal within a turn | **Complete** | `await_test.tscn`: `await A: resumed value=7` | `await await_signal(...)`; the host source completes the run-bound awaitable. |
 | Await - cross-frame cooperative | **Complete** | `cross_frame.tscn`: `cross: PASS resumed with 2` | `CoopRun` + `process_frame` pump; the awaiting node can be re-entered (its own `_process` emits the signal). |

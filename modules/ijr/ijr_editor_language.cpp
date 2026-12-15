@@ -35,7 +35,11 @@
 #include "ijr_bridge.h"
 #include "ijr_script.h"
 
+#include "core/io/dir_access.h"
+#include "core/io/resource_loader.h"
+#include "core/io/resource_saver.h"
 #include "core/object/class_db.h"
+#include "core/object/script_language.h"
 #include "core/string/print_string.h"
 
 #include "lexer/lexer.hpp"
@@ -625,8 +629,8 @@ void ijr_editor_language_selftest() {
 
 	IjrEditorLanguage editor;
 	int failures = 0;
-	const auto check = [&failures](bool p_ok, const char *p_what) {
-		print_line(vformat("%s editor: %s", p_ok ? "ok  " : "FAIL", String::utf8(p_what)));
+	const auto check = [&failures](bool p_ok, const String &p_what) {
+		print_line(vformat("%s editor: %s", p_ok ? "ok  " : "FAIL", p_what));
 		if (!p_ok) {
 			failures++;
 		}
@@ -711,6 +715,54 @@ void ijr_editor_language_selftest() {
 		List<Warning> warnings;
 		const bool ok = editor.validate("class Broken:\n    Public func f() -> nothing\n        return\n", "res://broken.ijr", &errors, &warnings, nullptr, nullptr);
 		check(!ok && !errors.is_empty() && errors.front()->get().start_line > 0, "validate: parse error with a line");
+	}
+
+	// End to end of the create-script dialog path: make_template ->
+	// ResourceSaver::save -> script_created (here: load it back and use it).
+	{
+		IjrLanguage *language = IjrLanguage::get_singleton();
+		const String path = "res://__ijr_selftest_created.ijr";
+		const String tool_path = "res://__ijr_selftest_tool.ijr";
+
+		Ref<Script> created = language->make_template("", "SelftestCreated", "Node2D");
+		check(created.is_valid() && created->get_source_code().contains("@extends Node2D"), "create: make_template extends Node2D");
+		const Error save_error = ResourceSaver::save(created, path, ResourceSaver::FLAG_CHANGE_PATH);
+		check(save_error == OK, "create: ResourceSaver saves the template (" + itos(save_error) + ")");
+		Ref<Script> loaded = ResourceLoader::load(path);
+		check(loaded.is_valid(), "create: saved script loads back");
+
+		const String source = loaded.is_valid() ? loaded->get_source_code() : String();
+		List<CompletionOption> options;
+		bool force = false;
+		String hint;
+		editor.complete_code(source + "eng" + sentinel + "\n", path, nullptr, &options, force, hint);
+		bool offers_engine = false;
+		for (const CompletionOption &option : options) {
+			offers_engine = offers_engine || option.insert_text == "engine_call";
+		}
+		check(offers_engine, "create: completion works on the new script");
+
+		List<ScriptError> errors;
+		List<Warning> warnings;
+		check(editor.validate(source, path, &errors, &warnings, nullptr, nullptr) && errors.is_empty(), "create: new script validates");
+
+		// @tool registration: in editor mode (scripting disabled) only a tool
+		// script may instantiate, exactly like GDScript.
+		Ref<Script> tool_script = language->make_template("` @extends Node\n` @tool\nclass SelftestTool:\n    Public func _ready(child: self) -> nothing:\n        return\n", "SelftestTool", "Node");
+		const Error tool_save_error = ResourceSaver::save(tool_script, tool_path, ResourceSaver::FLAG_CHANGE_PATH);
+		check(tool_save_error == OK, "create: saves the @tool template (" + itos(tool_save_error) + ")");
+		Ref<Script> loaded_tool = ResourceLoader::load(tool_path);
+		ScriptServer::set_scripting_enabled(false);
+		const bool tool_instantiates = loaded_tool.is_valid() && loaded_tool->can_instantiate();
+		const bool plain_instantiates = loaded.is_valid() && loaded->can_instantiate();
+		ScriptServer::set_scripting_enabled(true);
+		check(tool_instantiates, "create: @tool script registers in editor mode");
+		check(!plain_instantiates, "create: non-tool script is a placeholder in editor mode");
+
+		DirAccess::remove_absolute(path);
+		DirAccess::remove_absolute(path + ".uid");
+		DirAccess::remove_absolute(tool_path);
+		DirAccess::remove_absolute(tool_path + ".uid");
 	}
 
 	if (failures == 0) {

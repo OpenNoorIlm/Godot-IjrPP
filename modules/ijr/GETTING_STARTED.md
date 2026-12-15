@@ -200,7 +200,43 @@ If you only need the return value later, use a callback or a future handle:
 Engine code can call `node.call_async(method, callback, args...)` too, where
 `callback` is a `Callable` or an Ijr function name.
 
-## 8. Editor scripts with @tool
+## 8. Multiplayer RPC
+
+Mark each method that may be called remotely with an `@rpc` header directive;
+the configuration string is the same as GDScript's:
+
+```ijr
+` @rpc("any_peer", "call_local", "reliable") take_hit
+` @rpc("any_peer", "call_local", "reliable") state_reply
+
+class Player:
+    Public func take_hit(child: self, int(amount)) -> nothing:
+        printl("hit for " + str(amount))
+
+    Public func state_reply(child: self, Vector2(pos), int(who)) -> nothing:
+        printl("reply " + str(pos) + " from " + str(who))
+
+    Public func _ready(child: self) -> nothing:
+        peer := engine_new("ENetMultiplayerPeer")
+        engine_call_on2(peer, "create_client", "127.0.0.1", "7799")
+        engine_set_on(engine_call("get_multiplayer"), "multiplayer_peer", peer)
+
+    Public func _on_connected(child: self) -> nothing:
+        rpc_id(1, "take_hit", 7)            ` to one peer
+        rpc("take_hit", 3)                 ` to every peer
+```
+
+- `rpc(name, args...)` and `rpc_id(peer, name, args...)` are injected helpers;
+  arguments are converted to the target method's declared parameter types.
+- Godot RPCs have no return value. For request/response, send a second RPC
+  back to the caller's peer id (the `state_reply` pattern used by
+  `net_server.ijr` / `net_client.ijr`).
+- A MultiplayerAPI peer must be installed on the tree's multiplayer object.
+- An RPC to a method that is missing or not marked `@rpc` is reported as
+  `Unable to get the RPC configuration for the function "..."` and dropped;
+  the script keeps running.
+
+## 9. Editor scripts with @tool
 
 ```ijr
 ` @tool
@@ -218,7 +254,7 @@ class ToolNode:
 a tool script. Without `@tool` the editor creates a placeholder and the code
 does not run.
 
-## 9. Debugging
+## 10. Debugging
 
 Run the project with the debugger (`-d`) and set a breakpoint from the editor
 or on the command line:
@@ -243,7 +279,7 @@ At the breakpoint the local debugger accepts:
 Conditional breakpoints are not available in this Godot version (its
 `ScriptDebugger` stores line/source pairs only).
 
-## 10. Hot reload
+## 11. Hot reload
 
 Save the script while the project runs (or call `reload_script()` from Ijr, or
 `reload_script_on(target)`). Field values are kept, changed method bodies apply

@@ -35,6 +35,9 @@ class NetClient:
         rpc_id(1, "take_hit", 7)
         rpc_id(1, "sync_state", str(vec2("(3, 4)")), owner_id(), str(quaternion("(0, 0, 0, 1)")))
         rpc_id(1, "request_state", my_id, owner_id())
+        ` A missing RPC target must report a clean error, not crash.
+        rpc_id(1, "definitely_missing", "x")
+        printl("client after missing rpc")
         timer := engine_call_on1(engine_call("get_tree"), "create_timer", "2.0")
         engine_connect_on(timer, "timeout", "on_done")
 
