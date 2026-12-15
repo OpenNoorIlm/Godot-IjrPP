@@ -210,6 +210,15 @@ static String _arg_expression(const Ijr::TypeNode &p_type) {
 	if (name == "PackedFloat32Array" || name == "PackedFloat64Array") {
 		return "__ijr_parse_float_array(__ijr_next_arg())";
 	}
+	if (name == "PackedVector2Array") {
+		return "__ijr_parse_vec2_array(__ijr_next_arg())";
+	}
+	if (name == "PackedVector3Array") {
+		return "__ijr_parse_vec3_array(__ijr_next_arg())";
+	}
+	if (name == "PackedColorArray") {
+		return "__ijr_parse_color_array(__ijr_next_arg())";
+	}
 	if (name == "Dyn" || name == "Any" || name == "Variant") {
 		return "__ijr_variant(__ijr_next_arg())";
 	}
@@ -1240,8 +1249,12 @@ func __ijr_unquote(text: str) -> str:
     return t
 
 ` Top-level elements of `[a, b, [c, d]]` (quotes and nesting respected).
+` A leading `::array::` marker (opaque element types) is accepted.
 func __ijr_parse_array(text: str) -> array[str]:
     body := __ijr_trim(text)
+    if (body.find("::array::") == 0):
+        body = body.substr(9, body.size() - 9)
+        body = __ijr_trim(body)
     if (body.size() >= 2):
         if (int(body[0]) == 91 and int(body[body.size() - 1]) == 93):
             body = body.substr(1, body.size() - 2)
@@ -1288,6 +1301,27 @@ func __ijr_parse_float_array(text: str) -> array[float]:
         items.push_back(float(__ijr_unquote(parts[i])))
     return items
 
+func __ijr_parse_vec2_array(text: str) -> array[Vec2]:
+    parts := __ijr_parse_array(text)
+    items := []
+    for (int i = 0; i < parts.size(); i++):
+        items.push_back(vec2(parts[i]))
+    return items
+
+func __ijr_parse_vec3_array(text: str) -> array[Vec3]:
+    parts := __ijr_parse_array(text)
+    items := []
+    for (int i = 0; i < parts.size(); i++):
+        items.push_back(vec3(parts[i]))
+    return items
+
+func __ijr_parse_color_array(text: str) -> array[Color]:
+    parts := __ijr_parse_array(text)
+    items := []
+    for (int i = 0; i < parts.size(); i++):
+        items.push_back(color(parts[i]))
+    return items
+
 ` Extract the number from `Type(handle=N)` (a bare number is accepted too).
 func __ijr_handle(text: str) -> str:
     t := __ijr_trim(text)
@@ -1331,6 +1365,8 @@ func __ijr_variant(text: str) -> Dyn:
         return text.substr(7, text.size() - 7)
     if (text == "::null::"):
         return null
+    if (text.find("::array::") == 0):
+        return __ijr_parse_array(text)
     if (text.find("Dict(handle=") == 0):
         return __ijr_dict(text)
     if (text.find("Callable(handle=") == 0):
@@ -1374,6 +1410,23 @@ func dict_erase(d: Dict, key: str) -> nothing:
 
 func dict_clear(d: Dict) -> nothing:
     __ijr_host("dict_clear", __ijr_fields([d.handle]))
+
+` Int-key conveniences: keys are converted from their typed text form, so
+` dict_get(d, vint(3)) addresses the int key 3 as well.
+func dict_get_int_key(d: Dict, int(key)) -> str:
+    return dict_get(d, vint(key))
+
+func dict_get_int_key_value(d: Dict, int(key)) -> int:
+    return int(dict_get(d, vint(key)))
+
+func dict_set_int_key(d: Dict, int(key), value: str) -> nothing:
+    dict_set(d, vint(key), value)
+
+func dict_has_int_key(d: Dict, int(key)) -> bool:
+    return dict_has(d, vint(key))
+
+func dict_erase_int_key(d: Dict, int(key)) -> nothing:
+    dict_erase(d, vint(key))
 
 ` ==== Callable handles ====
 func make_callable(target: str, method: str) -> Callable:
@@ -1864,6 +1917,27 @@ const Variant *IjrInterpreterBridge::_value_handle(const String &p_text) const {
 	return it == value_handles.end() ? nullptr : &it->second;
 }
 
+// Does this value (or an element of a nested Array) need a handle?
+static bool _has_opaque_value(const Variant &p_value) {
+	switch (p_value.get_type()) {
+		case Variant::DICTIONARY:
+		case Variant::CALLABLE:
+		case Variant::RID:
+			return true;
+		case Variant::ARRAY: {
+			const Array array = p_value;
+			for (int i = 0; i < array.size(); i++) {
+				if (_has_opaque_value(array[i])) {
+					return true;
+				}
+			}
+			return false;
+		}
+		default:
+			return false;
+	}
+}
+
 // Member form: opaque types become handles.
 String IjrInterpreterBridge::_variant_to_text(const Variant &p_value) {
 	switch (p_value.get_type()) {
@@ -1873,6 +1947,23 @@ String IjrInterpreterBridge::_variant_to_text(const Variant &p_value) {
 			return vformat("Callable(handle=%d)", _store_handle(p_value));
 		case Variant::RID:
 			return vformat("RID(handle=%d)", _store_handle(p_value));
+		case Variant::ARRAY: {
+			// Keep the plain `[a, b]` shape for basic elements (existing
+			// scripts parse it as text); only mark arrays that carry opaque
+			// values so their elements can be rebuilt as handles.
+			if (!_has_opaque_value(p_value)) {
+				return _variant_to_text_basic(p_value);
+			}
+			const Array array = p_value;
+			String out = "::array::[";
+			for (int i = 0; i < array.size(); i++) {
+				if (i > 0) {
+					out += ", ";
+				}
+				out += _variant_to_text(array[i]);
+			}
+			return out + "]";
+		}
 		default:
 			return _variant_to_text_basic(p_value);
 	}
@@ -1992,6 +2083,38 @@ Variant IjrInterpreterBridge::_text_to_variant(const String &p_text, Variant::Ty
 					return *value;
 				}
 			}
+			// Ijr object text is structured enough to infer the Godot type;
+			// bare numbers/strings/bools stay text (indistinguishable).
+			if (p_text.begins_with("::array::")) {
+				return _text_to_variant(p_text, Variant::ARRAY);
+			}
+			if (p_text.begins_with("Vec2(")) {
+				return _parse_builtin_text(p_text, Variant::VECTOR2);
+			}
+			if (p_text.begins_with("Vec3(")) {
+				return _parse_builtin_text(p_text, Variant::VECTOR3);
+			}
+			if (p_text.begins_with("Color(")) {
+				return _parse_builtin_text(p_text, Variant::COLOR);
+			}
+			if (p_text.begins_with("Rect2(")) {
+				return _parse_builtin_text(p_text, Variant::RECT2);
+			}
+			if (p_text.begins_with("AABB(")) {
+				return _parse_builtin_text(p_text, Variant::AABB);
+			}
+			if (p_text.begins_with("Quaternion(")) {
+				return _parse_builtin_text(p_text, Variant::QUATERNION);
+			}
+			if (p_text.begins_with("Basis(")) {
+				return _parse_builtin_text(p_text, Variant::BASIS);
+			}
+			if (p_text.begins_with("Plane(")) {
+				return _parse_builtin_text(p_text, Variant::PLANE);
+			}
+			if (p_text.begins_with("Projection(")) {
+				return _parse_builtin_text(p_text, Variant::PROJECTION);
+			}
 			return Variant(p_text);
 		case Variant::BOOL:
 			return p_text == "true" || p_text == "1";
@@ -2018,8 +2141,39 @@ Variant IjrInterpreterBridge::_text_to_variant(const String &p_text, Variant::Ty
 			const Variant *value = _value_handle(p_text);
 			return value ? *value : Variant();
 		}
-		case Variant::ARRAY:
+		case Variant::ARRAY: {
+			// `::array::[...]` marks elements that may be handles/typed text;
+			// the plain form keeps the historical raw-text elements.
+			if (p_text.begins_with("::array::")) {
+				Array out;
+				for (const String &element : _split_text_elements(p_text.substr(9))) {
+					out.push_back(_text_to_variant(element, Variant::NIL));
+				}
+				return out;
+			}
 			return _parse_array_text(p_text);
+		}
+		case Variant::PACKED_VECTOR2_ARRAY: {
+			PackedVector2Array out;
+			for (const String &part : _split_text_elements(p_text)) {
+				out.push_back(_parse_builtin_text(part, Variant::VECTOR2));
+			}
+			return out;
+		}
+		case Variant::PACKED_VECTOR3_ARRAY: {
+			PackedVector3Array out;
+			for (const String &part : _split_text_elements(p_text)) {
+				out.push_back(_parse_builtin_text(part, Variant::VECTOR3));
+			}
+			return out;
+		}
+		case Variant::PACKED_COLOR_ARRAY: {
+			PackedColorArray out;
+			for (const String &part : _split_text_elements(p_text)) {
+				out.push_back(_parse_builtin_text(part, Variant::COLOR));
+			}
+			return out;
+		}
 		case Variant::PACKED_BYTE_ARRAY: {
 			PackedByteArray out;
 			for (const String &part : _split_text_elements(p_text)) {
@@ -2773,7 +2927,7 @@ std::string IjrInterpreterBridge::_handle_host_op(const std::string &p_op, const
 			return p_op == "dict_has" ? "false" : "";
 		}
 		Dictionary dict = *handle;
-		const Variant key(_gs(fields[1]));
+		const Variant key = _text_to_variant(_gs(fields[1]), Variant::NIL);
 		if (p_op == "dict_has") {
 			return dict.has(key) ? "true" : "false";
 		}
@@ -2792,7 +2946,7 @@ std::string IjrInterpreterBridge::_handle_host_op(const std::string &p_op, const
 			return "";
 		}
 		Dictionary dict = *handle;
-		dict[Variant(_gs(fields[1]))] = _text_to_variant(_gs(fields[2]), Variant::NIL);
+		dict[_text_to_variant(_gs(fields[1]), Variant::NIL)] = _text_to_variant(_gs(fields[2]), Variant::NIL);
 		return "";
 	}
 	if (p_op == "dict_size") {
@@ -2822,7 +2976,13 @@ std::string IjrInterpreterBridge::_handle_host_op(const std::string &p_op, const
 				out += ", ";
 			}
 			first = false;
-			out += _variant_to_text(p_op == "dict_keys" ? entry.key : entry.value);
+			if (p_op == "dict_keys") {
+				// String keys stay plain; other key types get their typed text
+				// marker so they can be passed back to dict_get/set/has.
+				out += entry.key.get_type() == Variant::STRING ? String(entry.key) : _variant_to_text_typed(entry.key);
+			} else {
+				out += _variant_to_text(entry.value);
+			}
 		}
 		return _ss(out + "]");
 	}
@@ -3027,7 +3187,7 @@ Variant IjrInterpreterBridge::_decode_return(const std::string &p_payload, const
 		return text;
 	}
 	if (type_name == "array") {
-		return _parse_array_text(text);
+		return _text_to_variant(text, Variant::ARRAY);
 	}
 	const Variant::Type builtin = Variant::get_type_by_name(type_name);
 	if (builtin != Variant::VARIANT_MAX && builtin != Variant::NIL && builtin != Variant::OBJECT) {

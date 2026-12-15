@@ -100,6 +100,56 @@ class VariantTest:
         self.check("packed int count", str(breaks.size()), "1")
         self.check("packed int first", str(breaks[0]), "0")
 
+        ` packed Vector2 / Vector3 / Color arrays
+        line := engine_new("Line2D")
+        engine_set_on(line, "points", "[(1, 2), (3, 4)]")
+        points := __ijr_parse_vec2_array(engine_get_on(line, "points"))
+        self.check("packed vec2 count", str(points.size()), "2")
+        self.check("packed vec2 first", str(points[0].x) + "," + str(points[0].y), "1.000000,2.000000")
+        self.check("packed vec2 last", str(points[1].y), "4.000000")
+
+        nav := engine_new("NavigationMesh")
+        engine_set_on(nav, "vertices", "[(1, 2, 3), (4, 5, 6)]")
+        verts := __ijr_parse_vec3_array(engine_get_on(nav, "vertices"))
+        self.check("packed vec3 count", str(verts.size()), "2")
+        self.check("packed vec3 last", str(verts[1].z), "6.000000")
+
+        grad := engine_new("Gradient")
+        engine_set_on(grad, "colors", "[(1, 0, 0, 1), (0, 1, 0, 1)]")
+        cols := __ijr_parse_color_array(engine_get_on(grad, "colors"))
+        self.check("packed color count", str(cols.size()), "2")
+        self.check("packed color first", str(cols[0].r), "1.000000")
+        self.check("packed color last", str(cols[1].g), "1.000000")
+
+        ` ===== arrays carrying opaque values =====
+        pl_text := engine_call("get_property_list")
+        self.check("array marker", str(pl_text.find("::array::") == 0), "true")
+        entries := __ijr_parse_array(pl_text)
+        self.check("array entries", str(entries.size() > 0), "true")
+        first_name := dict_get(__ijr_dict(entries[0]), "name")
+        self.check("array element dict", str(first_name.size() > 0), "true")
+        engine_call_on2(owner_id(), "set_meta", "plist", pl_text)
+        back := __ijr_parse_array(engine_call_on2(owner_id(), "get_meta", "plist", "null"))
+        self.check("array engine roundtrip", str(back.size() == entries.size()), "true")
+
+        ` ===== untyped argument inference (Ijr object text) =====
+        v2 := vec2("(1, 2)")
+        engine_call_on2(owner_id(), "set_meta", "inferred_v", str(v2))
+        self.check("untyped inferred vec2", engine_call_on2(owner_id(), "get_meta", "inferred_v", "null"), "(1.0, 2.0)")
+
+        ` ===== non-string Dictionary keys =====
+        di := dict_new()
+        dict_set_int_key(di, 3, "three")
+        dict_set_int_key(di, 7, vint(70))
+        self.check("int key str", dict_get_int_key(di, 3), "three")
+        self.check("int key value", str(dict_get_int_key_value(di, 7)), "70")
+        self.check("int key has", str(dict_has_int_key(di, 7)), "true")
+        key_texts := dict_keys(di)
+        self.check("int key addressable", str(dict_get(di, key_texts[0]).size() > 0), "true")
+        dict_erase_int_key(di, 3)
+        self.check("int key erased", str(dict_has_int_key(di, 3)), "false")
+
+        engine_call_on(line, "free")
         engine_call_on(code, "free")
         engine_call_on(label, "free")
         engine_call_on(arm, "free")

@@ -58,6 +58,14 @@ class Player:
         if (name == "extra"):
             self.dyn = value
 
+    ` Property list entries now cross as Dictionary handles.
+    Public func prop_field(child: self, array[str](entries), str(prop), str(field)) -> str:
+        for (int i = 0; i < entries.size(); i++):
+            d := __ijr_dict(entries[i])
+            if (dict_get(d, "name") == prop):
+                return dict_get(d, field)
+        return "<missing " + prop + ">"
+
     Public func _ready(child: self) -> nothing:
         printl("class _ready on " + self.get_name() + ", speed=" + str(self.speed) + ", label=" + self.label + ", alive=" + str(self.alive))
         printl("class _ready engine get speed=" + engine_get("speed"))
@@ -71,18 +79,11 @@ class Player:
 
         printl("array items from Godot: " + str(self.items) + " engine=" + engine_get("items"))
         pl := engine_call("get_property_list")
-        at := pl.find("speed")
-        start := at - 60
-        if (start < 0):
-            start = 0
-        printl("property list around speed: " + pl.substr(start, 130))
-        at = pl.find("dynamic_hp")
-        printl("dynamic property in list: " + pl.substr(at, 60))
-        printl("dynamic_hp value: " + engine_get("dynamic_hp"))
-        at = pl.find("IDLE,RUN")
-        printl("mode enum hint: " + pl.substr(at - 80, 110))
-        at = pl.find("0,50")
-        printl("items range hint: " + pl.substr(at - 80, 110))
+        entries := __ijr_parse_array(pl)
+        printl("property speed hint: " + self.prop_field(entries, "speed", "hint_string"))
+        printl("dynamic property in list: " + self.prop_field(entries, "dynamic_hp", "name"))
+        printl("mode enum hint: " + self.prop_field(entries, "mode", "hint_string"))
+        printl("items range hint: " + self.prop_field(entries, "items", "hint_string"))
         printl("pos member: x=" + str(self.pos.x) + " y=" + str(self.pos.y) + " engine=" + engine_get("pos"))
         self.pos.x = 5.0
         engine_set("pos", str(self.pos))
@@ -105,14 +106,10 @@ class Player:
         printl("await: before")
         value := await __ijr_await
         printl("await: resumed with " + str(value))
-        at = pl.find("save_file")
-        printl("save_file hint: " + pl.substr(at, 90))
-        at = pl.find("data_dir")
-        printl("data_dir hint: " + pl.substr(at, 90))
-        at = pl.find("tint_no_alpha")
-        printl("tint hint: " + pl.substr(at, 90))
-        at = pl.find("target_path")
-        printl("node path hint: " + pl.substr(at, 90))
+        printl("save_file hint: " + self.prop_field(entries, "save_file", "hint_string"))
+        printl("data_dir hint: " + self.prop_field(entries, "data_dir", "hint_string"))
+        printl("tint hint: " + self.prop_field(entries, "tint_no_alpha", "hint_string"))
+        printl("node path hint: " + self.prop_field(entries, "target_path", "hint_string"))
         printl("debug members of this frame:")
         printl(debug_members())
 

@@ -196,7 +196,10 @@ Godot side:
 
 - `Dict(handle)` with `dict_new()`, `dict_get`/`dict_get_int`/`dict_get_float`,
   `dict_set`, `dict_has`, `dict_keys`, `dict_values`, `dict_size`,
-  `dict_erase` and `dict_clear`. Keys are strings.
+  `dict_erase` and `dict_clear`. Keys are converted from their typed text form,
+  so `dict_get(d, vint(3))` addresses an int key; the `dict_*_int_key` helpers
+  wrap that. `dict_keys()` leaves string keys plain and tags other key types
+  (`::int::3`), so a key from `dict_keys()` can be passed straight back.
 - `Callable(handle)` with `make_callable(target, method)`, `callable_valid` and
   `call_callable(callable, args...)`.
 - `Rid(handle)` for RID arguments and results (e.g. `get_rid()`).
@@ -206,14 +209,24 @@ handle from its text form (also done automatically for declared
 `Dictionary`/`Callable`/`RID` arguments).
 
 Packed arrays cross as Ijr arrays: `PackedStringArray` as `array[str]`,
-`PackedInt32Array`/`PackedInt64Array`/`PackedByteArray` as `array[int]`, and
-`PackedFloat32Array`/`PackedFloat64Array` as `array[float]`. The
-`__ijr_parse_str_array`/`__ijr_parse_int_array`/`__ijr_parse_float_array`
-helpers convert the text form.
+`PackedInt32Array`/`PackedInt64Array`/`PackedByteArray` as `array[int]`,
+`PackedFloat32Array`/`PackedFloat64Array` as `array[float]`,
+`PackedVector2Array` as `array[Vec2]`, `PackedVector3Array` as `array[Vec3]`
+and `PackedColorArray` as `array[Color]`. The `__ijr_parse_*_array` helpers
+convert the text form.
+
+An Array that contains `Dictionary`/`Callable`/`RID` values is prefixed with
+`::array::` and its elements are converted individually:
+`::array::[Dict(handle=3), ...]`. Plain arrays keep their historical
+`[a, b]` text. `__ijr_parse_array` accepts the marker, and a marked array
+passed to an untyped engine parameter becomes a real Godot Array.
 
 An untyped (`Dyn`/`Any`/`Variant`) parameter keeps the runtime type of a
 scalar argument: int, float, bool and null arrive as themselves and strings
 stay strings (the bridge marks them, and `__ijr_variant` decodes the marker).
+Going the other way, structured Ijr object text (`Vec2(...)`, `Dict(handle=...)`,
+`::array::[...]`) is inferred back to the Godot type; bare numbers, booleans and
+strings are ambiguous and still need `vint`/`vfloat`/`vbool`/`vstr`/`vnull`.
 
 ## Execution model
 
@@ -453,7 +466,7 @@ returned by a call that suspends is lost to its synchronous caller (it gets
 null) - use `call_async` when the value matters; void engine callbacks
 (`_ready`, `_process`, ...) are the natural direct case.
 
-Binding scope: each script instance has its own `Ijr::Interpreter` and host
+Binding scope: each script instance has itscope: each script instance has its own `Ijr::Interpreter` and host
 source, and each run has its own globals and `__ijr_await` binding (released
 with the run), so nested runs no longer share one name.
 
@@ -484,10 +497,12 @@ listed as locals.
   stream protocol, which costs a few conversions per call.
 - Godot class and pointer members stay Ijr-only (not script properties).
 - `Dictionary`, `Callable` and `RID` cross as handles; an Array that contains
-  them still crosses as plain text (only direct values are converted).
-- Dictionary keys are strings, and values passed to `dict_set` are text
-  unless wrapped with `vint`/`vfloat`/`vbool`/`vstr`/`vnull` or a handle.
-- An untyped engine argument coming from Ijr is still text unless wrapped with
+  them uses the `::array::` marker and per-element conversion.
+- Dictionary keys are converted from typed text (int keys work); values passed
+  to `dict_set` are text unless wrapped with `vint`/`vfloat`/`vbool`/`vstr`/
+  `vnull` or a handle.
+- An untyped engine argument coming from Ijr is inferred for structured object
+  text, but bare numbers/booleans/strings stay ambiguous and need
   `vint`/`vfloat`/`vbool`/`vstr`/`vnull`; the reverse direction (engine -> Ijr)
   keeps the runtime type.
 - This Godot version's `EditorLanguage` has no hover-documentation hook;
