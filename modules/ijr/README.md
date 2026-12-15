@@ -154,6 +154,7 @@ Injected into every script:
 | `emit_later(target, signal, delay_ms, value)` | test helper: emit a signal after a delay |
 | `vint/vfloat/vbool/vstr/vnull(value)` | typed value for an engine method's `Variant` parameter |
 | `call_async(method, callback, args...)` | run a method asynchronously; the callback gets its return value when it completes |
+| `call_future(method, args...)` | run a method asynchronously; returns a handle to poll (`future_done`/`future_result`) or `await` (`await_future`) |
 | `vec2(text)` / `vec3(text)` / `color(text)` | parse engine text into a vector object |
 | `engine_vec2(name)` / `engine_vec3(name)` / `engine_color(name)` | typed engine reads |
 
@@ -400,6 +401,12 @@ What works in a Godot script:
   is a Callable or an Ijr function name. `async_test.tscn` starts an awaiting
   `int` method and a `Vector2` method, receives both values in later frames and
   prints `async: PASS both results received`.
+- `call_future(method, args...)` - the same start, but returns a future handle
+  instead of taking a callback. `future_done(f)` / `future_result(f)` poll it,
+  and `await await_future(f)` suspends the caller until it completes (returning
+  the value immediately if it already has). `future_test.tscn` polls one
+  future, awaits another, and checks a synchronously-completed one, printing
+  `future: PASS polled=21 awaited=60`.
 - **Cross-frame `await`**: the bridge starts a `CoopRun`, returns to the Godot
   main loop when the await is `NotReady`, and a `process_frame` pump polls the
   host source and steps every suspended run until it completes. Nested script
@@ -464,5 +471,6 @@ multi-run/scoped-binding API (`CoopRun` handles, `CoopRun::bindAwaitable`,
 2. **Suspended-call return values**: a call that suspends cannot give its
    return value to the synchronous Godot caller. The module provides the
    `call_async(method, callback, args...)` convention (engine code:
-   `node.call_async(...)`) so callers can opt into a callback; a truly
-   synchronous return would still need a parent-side async calling convention.
+   `node.call_async(...)`) and the pollable/awaitable `call_future(...)` handle,
+   so callers can opt into either style; a truly synchronous return would still
+   need a parent-side async calling convention.

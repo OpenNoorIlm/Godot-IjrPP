@@ -30,6 +30,7 @@ patch in [CORE_CHANGES.md](CORE_CHANGES.md).
 | Await - signal within a turn | **Complete** | `await_test.tscn`: `await A: resumed value=7` | `await await_signal(...)`; the host source completes the run-bound awaitable. |
 | Await - cross-frame cooperative | **Complete** | `cross_frame.tscn`: `cross: PASS resumed with 2` | `CoopRun` + `process_frame` pump; the awaiting node can be re-entered (its own `_process` emits the signal). |
 | Await - async calling convention | **Complete** | `async_test.tscn`: `async: on_value(21) at frame 0`, `on_pos(4.5, 6.5)`, `PASS both results received, total=21` | `call_async(method, callback, args...)` from Ijr; `node.call_async(...)` from engine code (Callable or Ijr callback name). |
+| Await - future handle (poll/await) | **Complete** | `future_test.tscn`: `future: quick done=true result=6`, `awaited done -> 6`, `PASS polled=21 awaited=60` | `call_future(method, args...)` returns a handle; `future_done`/`future_result` poll it, `await await_future(f)` suspends until it completes (or returns immediately when done). |
 | Await - synchronous return of a suspended call | **Partial** | `call_async` covers the value delivery | A direct call that suspends still returns null to its synchronous caller; a real fix needs a parent-side async calling convention. |
 | Hot reload | **Complete** | `reload_test.tscn`: body `v1->v2->v3`, parse error then fix | State persists; changed bodies apply; new fields get zero values; a failed reload keeps the last good program, methods and properties. |
 | Editor - `@tool` execution | **Complete** | headless editor: `TOOL: _ready in the editor`, `TOOL: _process tick 1/2` | `can_instantiate()` honours `@tool` like GDScript; non-tool scripts stay placeholders. |
@@ -58,6 +59,7 @@ bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res:
 bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res://cross_frame.tscn
 bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res://reload_test.tscn
 bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res://async_test.tscn
+bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res://future_test.tscn
 printf 'bt\nlv\np base + self.ticks\nmv\nc\n' | bin/godot.linuxbsd.editor.x86_64 --headless -d --breakpoints res://debug_test.ijr:9 --path modules/ijr/test_project res://debug_test.tscn
 bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res://net_server.tscn &
 bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res://net_client.tscn

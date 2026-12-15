@@ -36,6 +36,7 @@
 #include "core/templates/hash_map.h"
 #include "core/variant/variant.h"
 
+#include <map>
 #include <memory>
 #include <vector>
 
@@ -87,6 +88,9 @@ struct HostAwaitRuntime;
 // One cooperative (host-driven) run; defined in ijr_bridge.cpp.
 struct IjrCoopCall;
 
+// A pollable/awaitable result of an async call; defined in ijr_bridge.cpp.
+struct IjrFuture;
+
 class IjrInterpreterBridge {
 public:
 	IjrInterpreterBridge(Object *p_owner, const Ref<IjrScript> &p_script, Ijr::Program *p_program);
@@ -126,6 +130,9 @@ private:
 	Vector<Ref<RefCounted>> created_refs; // keeps engine_new() objects alive
 	std::unique_ptr<Ijr::Interpreter> interpreter;
 	std::unique_ptr<HostAwaitRuntime> await_runtime;
+	// Handles for call_future(): scripts hold the id and poll/await it.
+	std::map<int, std::shared_ptr<IjrFuture>> futures;
+	int next_future_id = 1;
 
 	// Dispatch entry points are parsed once per (function, argument count)
 	// and then moved in and out of the script's program around each run.
@@ -157,6 +164,7 @@ private:
 	Variant _call_impl(const StringName &p_method, const Variant **p_args, int p_argcount, const Variant &p_callback, Callable::CallError &r_error);
 	std::shared_ptr<IjrCoopCall> _create_coop_call(const StringName &p_method, const Function &p_function, Ijr::FuncDecl *p_dispatch, const Variant **p_args, int p_argcount, const Variant &p_callback);
 	void _invoke_async_callback(const Variant &p_callback, const Variant &p_value);
+	void _complete_future(int p_id, const Variant &p_value);
 	void _on_pause(const Ijr::FrameInfo &p_info);
 	void _report_errors(const String &p_errors);
 	Object *_resolve_handle(const std::string &p_handle) const;

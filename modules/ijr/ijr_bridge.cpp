@@ -740,6 +740,15 @@ struct IjrCoopCall {
 	bool finished = false;
 };
 
+// Result handle of an async call started by call_future(). The script holds
+// the integer id; waiters are awaitables bound to other runs that resume when
+// this future completes.
+struct IjrFuture {
+	bool done = false;
+	Variant result;
+	std::vector<Ijr::HostAwaitable> waiters;
+};
+
 const char *const _ijr_host_prelude = R"IJR(` ==== Ijr++ <-> Godot host bindings, injected by modules/ijr ====
 ` args[0] is the owner object instance id.
 func __ijr_host(op: str, payload: str) -> str:
@@ -888,6 +897,26 @@ func call_async(method: str, callback: str, values: str...) -> nothing:
     for (int i = 0; i < values.size(); i++):
         all.push_back(str(values[i]))
     __ijr_host("call_async", __ijr_fields(all))
+
+` Async result as a handle: start `method` and return a future id. Poll it
+` with future_done()/future_result(), or suspend on it with await_future().
+func call_future(method: str, values: str...) -> str:
+    all := [method]
+    for (int i = 0; i < values.size(); i++):
+        all.push_back(str(values[i]))
+    return __ijr_host("call_future", __ijr_fields(all))
+
+func future_done(f: str) -> bool:
+    return __ijr_host("future_done", __ijr_fields([f])) == "true"
+
+func future_result(f: str) -> str:
+    return __ijr_host("future_result", __ijr_fields([f]))
+
+func await_future(f: str) -> Dyn:
+    if (future_done(f)):
+        return future_result(f)
+    __ijr_host("await_future", __ijr_fields([f]))
+    return __ijr_await
 
 func reload_script() -> nothing:
     __ijr_host("reload", "")
@@ -2276,6 +2305,83 @@ std::string IjrInterpreterBridge::_handle_host_op(const std::string &p_op, const
 		}
 		return "";
 	}
+	if (p_op == "call_future") {
+		// Like call_async, but the result is a handle the script can poll or
+		// await instead of a callback.
+		if (fields.empty()) {
+			return "";
+		}
+		const StringName method = _gs(fields[0]);
+		Vector<Variant::Type> param_types;
+		HashMap<StringName, Function>::Iterator function = functions.find(method);
+		if (function) {
+			for (const Ijr::ParamNode &param : function->value.decl->params) {
+				if (param.kind == Ijr::ParamKind::Self) {
+					continue;
+				}
+				param_types.push_back(_ijr_param_type(param.type));
+			}
+		}
+		std::vector<Variant> values;
+		values.reserve(fields.size() - 1);
+		for (size_t i = 1; i < fields.size(); i++) {
+			const Variant::Type type = (int)(i - 1) < param_types.size() ? param_types[i - 1] : Variant::NIL;
+			values.push_back(_text_to_variant(_gs(fields[i]), type));
+		}
+		std::vector<const Variant *> argptrs;
+		argptrs.reserve(values.size());
+		for (const Variant &value : values) {
+			argptrs.push_back(&value);
+		}
+		const int id = next_future_id++;
+		futures[id] = std::make_shared<IjrFuture>();
+		Callable::CallError error;
+		_call_impl(method, argptrs.empty() ? nullptr : argptrs.data(), (int)argptrs.size(), Variant(id), error);
+		if (error.error != Callable::CallError::CALL_OK) {
+			ERR_PRINT(vformat("Ijr: call_future('%s') failed.", method));
+		}
+		return _ss(itos(id));
+	}
+	if (p_op == "future_done") {
+		if (fields.empty()) {
+			return "false";
+		}
+		const int id = _gs(fields[0]).to_int();
+		std::map<int, std::shared_ptr<IjrFuture>>::iterator it = futures.find(id);
+		return (it != futures.end() && it->second->done) ? "true" : "false";
+	}
+	if (p_op == "future_result") {
+		if (fields.empty()) {
+			return "";
+		}
+		const int id = _gs(fields[0]).to_int();
+		std::map<int, std::shared_ptr<IjrFuture>>::iterator it = futures.find(id);
+		if (it == futures.end() || !it->second->done) {
+			return "";
+		}
+		return _ss(_variant_to_text(it->second->result));
+	}
+	if (p_op == "await_future") {
+		if (fields.empty() || !await_runtime) {
+			return "";
+		}
+		const int id = _gs(fields[0]).to_int();
+		std::map<int, std::shared_ptr<IjrFuture>>::iterator it = futures.find(id);
+		if (it == futures.end()) {
+			return "";
+		}
+		IjrCoopCall *call = await_runtime->current;
+		if (!call || !call->run.valid()) {
+			WARN_PRINT("Ijr: await_future needs a cooperative run.");
+			return "";
+		}
+		if (it->second->done) {
+			return _ss(_variant_to_text(it->second->result));
+		}
+		// Bind this run's await global and wake it when the future completes.
+		it->second->waiters.push_back(call->run.bindAwaitable("__ijr_await"));
+		return "";
+	}
 	if (p_op == "emit_later") {
 		// Test helper: the host source emits the signal after a delay. (The
 		// Godot main loop cannot advance while the interpreter blocks.)
@@ -2524,6 +2630,40 @@ std::shared_ptr<IjrCoopCall> IjrInterpreterBridge::_create_coop_call(const Strin
 	return call;
 }
 
+void IjrInterpreterBridge::_complete_future(int p_id, const Variant &p_value) {
+	std::map<int, std::shared_ptr<IjrFuture>>::iterator it = futures.find(p_id);
+	if (it == futures.end() || it->second->done) {
+		return;
+	}
+	const std::shared_ptr<IjrFuture> future = it->second;
+	future->done = true;
+	future->result = p_value;
+	// Wake every run awaiting this future. complete() only marks the run's
+	// await state ready; the pump resumes it on its next step, so this is safe
+	// from inside another run's step.
+	Ijr::HostValue host_value;
+	switch (p_value.get_type()) {
+		case Variant::INT:
+			host_value = Ijr::HostValue((long long)(int64_t)p_value);
+			break;
+		case Variant::FLOAT:
+			host_value = Ijr::HostValue((double)p_value);
+			break;
+		case Variant::BOOL:
+			host_value = Ijr::HostValue((bool)p_value);
+			break;
+		case Variant::NIL:
+			break;
+		default:
+			host_value = Ijr::HostValue(std::string(_variant_to_text(p_value).utf8().get_data()));
+			break;
+	}
+	for (Ijr::HostAwaitable &waiter : future->waiters) {
+		waiter.complete(host_value);
+	}
+	future->waiters.clear();
+}
+
 void IjrInterpreterBridge::_invoke_async_callback(const Variant &p_callback, const Variant &p_value) {
 	Variant value = p_value;
 	const Variant *args[1] = { &value };
@@ -2538,6 +2678,9 @@ void IjrInterpreterBridge::_invoke_async_callback(const Variant &p_callback, con
 		if (owner) {
 			owner->callp(StringName(p_callback), args, 1, error);
 		}
+	} else if (p_callback.get_type() == Variant::INT) {
+		// call_future(): the callback is the future handle.
+		_complete_future((int)p_callback, p_value);
 	}
 }
 

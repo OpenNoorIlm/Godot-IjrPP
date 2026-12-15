@@ -75,6 +75,7 @@ frames.
 | `property_test.tscn` | `res://property_test.tscn` | indexed `Object.get_indexed/set_indexed` on `array[int]`/`array[Vector2]`, and a `Tween` animating `items:2` |
 | `reload_test.tscn` | `res://reload_test.tscn` | hot reload: method body change, field added/removed, state kept, a parse error that keeps the last good program, then a fix |
 | `async_test.tscn` | `res://async_test.tscn` | async calling convention: `call_async(method, callback, args...)` (and engine-side `node.call_async`) delivers an awaiting method's int/Vector2 return value to a callback in a later frame (`async: PASS both results received`) |
+| `future_test.tscn` | `res://future_test.tscn` | future handle: `call_future` returns a pollable/awaitable result; `future_done`/`future_result` poll it, `await await_future` suspends on it, and an already-done future returns immediately (`future: PASS polled=21 awaited=60`) |
 | `cross_frame.tscn` | `res://cross_frame.tscn` | cross-frame `await <signal>`: `_ready` suspends, the main loop continues, the node's own `_process` emits the awaited signal in a later frame (a nested cooperative run), and the per-frame pump resumes it (`cross: PASS resumed with 2`). |
 | `debug_test.tscn` | `-d --breakpoints res://debug_test.ijr:9` with debugger commands on stdin | breakpoint pause, stack (`bt`), locals (`lv`), members (`mv`), in-frame expression (`p base + self.ticks` -> `14`) and stepping (`n`): `9 -> 10 -> 15` |
 | `net_server.tscn` + `net_client.tscn` | see below | ENet RPC in both directions, vector/quaternion/object arguments |
@@ -143,8 +144,10 @@ Checked against Ijr++ `830cf0b` and Godot `f2547cfeea` (see [STATUS.md](STATUS.m
 - Async calling convention: `call_async(method, callback, args...)` (Ijr) and
   `node.call_async(method, callback, args...)` (engine code, `callback` a
   Callable or Ijr function name) start a possibly-awaiting method and deliver
-  its return value to the callback when the run completes. A plain synchronous
-  call that suspends still returns null to its caller.
+  its return value to the callback when the run completes. `call_future(...)`
+  starts the same run but returns a handle that scripts poll
+  (`future_done`/`future_result`) or suspend on (`await await_future`). A plain
+  synchronous call that suspends still returns null to its caller.
 - Debugger: the parent's `Interpreter` debugger surface (`setSourceName`,
   `callStack`, `frameLocals`, `evalInFrame`, `setPauseHook`/`clearPauseHook`) is
   wired into the `ScriptLanguage` hooks. Locals, members, in-frame expression

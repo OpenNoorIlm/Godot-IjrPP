@@ -1,0 +1,44 @@
+` @extends Node
+` Future handle test: call_future() returns a result the script can poll with
+` future_done()/future_result() or suspend on with await_future().
+
+class FutureTest:
+    Public int frames = 0
+    Public int polled = 0
+    Public int awaited = 0
+    Public str pending = ""
+
+    Public func slow_value(child: self, int(base)) -> int:
+        await ijr::after(2, null)
+        return base * 3
+
+    Public func quick(child: self, int(base)) -> int:
+        return base + 1
+
+    Public func _ready(child: self) -> nothing:
+        f := call_future("slow_value", str(7))
+        self.pending = f
+        printl("future: started handle=" + f + " done=" + str(future_done(f)))
+        q := call_future("quick", str(5))
+        printl("future: quick done=" + str(future_done(q)) + " result=" + str(future_result(q)))
+        w := await await_future(q)
+        printl("future: awaited done -> " + str(w))
+        g := call_future("slow_value", str(20))
+        v := await await_future(g)
+        self.awaited = int(v)
+        printl("future: awaited second -> " + str(v) + " at frame " + str(self.frames))
+
+    Public func _process(child: self, float(delta)) -> nothing:
+        self.frames = self.frames + 1
+        if (self.pending != ""):
+            if (future_done(self.pending)):
+                self.polled = int(future_result(self.pending))
+                printl("future: polled first -> " + str(self.polled) + " at frame " + str(self.frames))
+                self.pending = ""
+        if (self.polled == 21):
+            if (self.awaited == 60):
+                printl("future: PASS polled=" + str(self.polled) + " awaited=" + str(self.awaited))
+                engine_call_on(engine_call("get_tree"), "quit")
+        if (self.frames >= 60):
+            printl("future: FAIL timeout polled=" + str(self.polled) + " awaited=" + str(self.awaited))
+            engine_call_on(engine_call("get_tree"), "quit")
