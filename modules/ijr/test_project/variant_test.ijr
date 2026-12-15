@@ -221,6 +221,20 @@ class VariantTest:
         f = call_future("vec_x", str(vec2("(3, 4)")))
         self.check("untyped vec2 object", future_result(f), "3.000000")
 
+        ` ===== marked array: string elements must survive commas =====
+        j := engine_new("JSON")
+        quoted_x := engine_call_on1(j, "stringify", "x", "")
+        q := ""
+        for (int i = 0; i < quoted_x.size(); i++):
+            if (int(quoted_x[i]) == 34):
+                q = quoted_x.substr(i, 1)
+                break
+        json_text := "{" + q + "k" + q + ": [" + q + "a, b" + q + ", {" + q + "x" + q + ": 1}]}"
+        engine_call_on1(j, "parse", json_text)
+        parsed_json := __ijr_dict(engine_call_on(j, "get_data"))
+        mixed := __ijr_parse_array(dict_get(parsed_json, "k"))
+        self.check("marked array string comma", str(mixed.size()), "2")
+
         engine_call_on(line, "free")
         engine_call_on(code, "free")
         engine_call_on(label, "free")

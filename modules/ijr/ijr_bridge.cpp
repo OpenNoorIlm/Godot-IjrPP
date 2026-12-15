@@ -121,23 +121,25 @@ static int _consumed_arg_count(const Ijr::FuncDecl &p_func, int p_argcount) {
 	return slots;
 }
 
-// Declared Ijr type of each argument slot the dispatch reads, in order.
-static Vector<const Ijr::TypeNode *> _slot_types(const Ijr::FuncDecl &p_func, int p_argcount) {
-	Vector<const Ijr::TypeNode *> out;
+// Declared Ijr type of one argument slot the dispatch reads (nullptr if the
+// function declares fewer slots than the call passes).
+static const Ijr::TypeNode *_slot_type(const Ijr::FuncDecl &p_func, int p_slot) {
 	int slot = 0;
 	for (const Ijr::ParamNode &param : p_func.params) {
 		if (param.kind == Ijr::ParamKind::Self) {
 			continue;
 		}
-		const int count = param.kind == Ijr::ParamKind::Grouped ? (int)param.group.size() : param.is_variadic ? p_argcount - slot : 1;
-		for (int i = 0; i < count && slot < p_argcount; i++, slot++) {
-			out.push_back(&param.type);
+		const int count = param.kind == Ijr::ParamKind::Grouped ? (int)param.group.size() : 1;
+		for (int i = 0; i < count; i++, slot++) {
+			if (slot == p_slot) {
+				return &param.type;
+			}
 		}
 		if (param.is_variadic) {
-			break;
+			return p_slot >= slot ? &param.type : nullptr;
 		}
 	}
-	return out;
+	return nullptr;
 }
 
 // Ijr type name -> Variant type (for arguments coming from the engine).
@@ -1314,14 +1316,23 @@ func __ijr_parse_array(text: str) -> array[str]:
         return parts
     depth := 0
     quoted := false
+    escaped := false
     start := 0
     for (int i = 0; i <= body.size(); i++):
         code := 0
         if (i < body.size()):
             code = int(body[i])
-        if (code == 34):
-            quoted = quoted == false
-        if (quoted == false):
+        if (quoted):
+            if (escaped):
+                escaped = false
+            else:
+                if (code == 92):
+                    escaped = true
+                if (code == 34):
+                    quoted = false
+        else:
+            if (code == 34):
+                quoted = true
             if (code == 91 or code == 40 or code == 123):
                 depth = depth + 1
             if (code == 93 or code == 41 or code == 125):
@@ -2089,7 +2100,15 @@ String IjrInterpreterBridge::_variant_to_text(const Variant &p_value) {
 				if (i > 0) {
 					out += ", ";
 				}
-				out += _variant_to_text(array[i]);
+				const Variant &element = array[i];
+				if (element.get_type() == Variant::STRING || element.get_type() == Variant::STRING_NAME) {
+					// Quote strings so commas/brackets inside them do not
+					// change the element split.
+					const String text = String(element).replace("\\", "\\\\").replace("\"", "\\\"");
+					out += "\"" + text + "\"";
+				} else {
+					out += _variant_to_text(element);
+				}
 			}
 			return out + "]";
 		}
@@ -2167,18 +2186,24 @@ static Vector<String> _split_text_elements(const String &p_text) {
 	}
 	int depth = 0;
 	bool quoted = false;
+	bool escaped = false;
 	int start = 0;
 	for (int i = 0; i <= text.length(); i++) {
 		const char32_t c = i < text.length() ? text[i] : 0;
-		if (c == '"') {
-			quoted = !quoted;
-		}
-		if (!quoted) {
-			if (c == '[' || c == '(' || c == '{') {
-				depth++;
-			} else if (c == ']' || c == ')' || c == '}') {
-				depth--;
+		if (quoted) {
+			if (escaped) {
+				escaped = false;
+			} else if (c == '\\') {
+				escaped = true;
+			} else if (c == '"') {
+				quoted = false;
 			}
+		} else if (c == '"') {
+			quoted = true;
+		} else if (c == '[' || c == '(' || c == '{') {
+			depth++;
+		} else if (c == ']' || c == ')' || c == '}') {
+			depth--;
 		}
 		if (i == text.length() || (!quoted && depth == 0 && c == ',')) {
 			out.push_back(text.substr(start, i - start).strip_edges());
@@ -2295,7 +2320,11 @@ Variant IjrInterpreterBridge::_text_to_variant(const String &p_text, Variant::Ty
 			if (p_text.begins_with("::array::")) {
 				Array out;
 				for (const String &element : _split_text_elements(p_text.substr(9))) {
-					out.push_back(_text_to_variant(element, Variant::NIL));
+					if (element.length() >= 2 && element.begins_with("\"") && element.ends_with("\"")) {
+						out.push_back(_unquote_text(element));
+					} else {
+						out.push_back(_text_to_variant(element, Variant::NIL));
+					}
 				}
 				return out;
 			}
@@ -3434,10 +3463,10 @@ std::shared_ptr<IjrCoopCall> IjrInterpreterBridge::_create_coop_call(const Strin
 		// Only the arguments the dispatch reads: leftover lines would be
 		// consumed by a later inputl() (e.g. an engine call answer).
 		const int consumed = _consumed_arg_count(*p_function.decl, p_argcount);
-		const Vector<const Ijr::TypeNode *> slot_types = _slot_types(*p_function.decl, consumed);
 		for (int i = 0; i < consumed; i++) {
-			const String text = i < slot_types.size() ? _arg_text(*p_args[i], *slot_types[i]) : _variant_to_text(*p_args[i]);
-			call->input.push_line(_ss(_encode_bytes(text)));
+			const Ijr::TypeNode *type = _slot_type(*p_function.decl, i);
+			const String text = type ? _arg_text(*p_args[i], *type) : _variant_to_text(*p_args[i]);
+			call->input.push_line(_ss(_encode_answer(text)));
 		}
 	}
 
@@ -3585,10 +3614,10 @@ Variant IjrInterpreterBridge::_call_impl(const StringName &p_method, const Varia
 		// Only the arguments the dispatch reads: leftover lines would be
 		// consumed by a later inputl() (e.g. an engine call answer).
 		const int consumed = _consumed_arg_count(*function.decl, p_argcount);
-		const Vector<const Ijr::TypeNode *> slot_types = _slot_types(*function.decl, consumed);
 		for (int i = 0; i < consumed; i++) {
-			const String text = i < slot_types.size() ? _arg_text(*p_args[i], *slot_types[i]) : _variant_to_text(*p_args[i]);
-			input.push_line(_ss(_encode_bytes(text)));
+			const Ijr::TypeNode *type = _slot_type(*function.decl, i);
+			const String text = type ? _arg_text(*p_args[i], *type) : _variant_to_text(*p_args[i]);
+			input.push_line(_ss(_encode_answer(text)));
 		}
 	}
 	IjrHostOutputBuffer output;

@@ -1,0 +1,35 @@
+` @extends Node
+` Script-heavy benchmark: signal emissions (engine -> Ijr callback) and
+` re-entrant method calls with string arguments.
+
+class BenchCalls:
+    signal ticked: str
+    Public int handled = 0
+
+    Public func on_ticked(child: self, str(value)) -> nothing:
+        self.handled = self.handled + value.size()
+
+    Public func compute(child: self, str(a), str(b)) -> str:
+        return a + b
+
+    Public func _ready(child: self) -> nothing:
+        engine_connect_on(owner_id(), "ticked", "on_ticked")
+        ` warm up
+        for (int i = 0; i < 200; i++):
+            emit ticked("warm")
+            engine_call_on2(owner_id(), "compute", "a", "b")
+
+        rounds := 5000
+        t0 := now_ms()
+        for (int i = 0; i < rounds; i++):
+            emit ticked("tick")
+        t1 := now_ms()
+        t2 := now_ms()
+        for (int i = 0; i < rounds; i++):
+            engine_call_on2(owner_id(), "compute", "abc", "def")
+        t3 := now_ms()
+
+        printl("bench signal: " + str(t1 - t0) + " ms for " + str(rounds))
+        printl("bench reentrant call: " + str(t3 - t2) + " ms for " + str(rounds))
+        printl("bench handled: " + str(self.handled))
+        engine_call_on(engine_call("get_tree"), "quit")

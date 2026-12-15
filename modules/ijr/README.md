@@ -222,9 +222,10 @@ Packed arrays cross as Ijr arrays: `PackedStringArray` as `array[str]`,
 An Array that contains `Dictionary`/`Callable`/`RID` values is prefixed with
 `::array::` and its elements are converted individually:
 `::array::[Dict(handle=3), ...]`. The marker is recursive (nested arrays keep
-their own marker as needed). Plain arrays keep their historical `[a, b]` text.
-`__ijr_parse_array` accepts the marker, and a marked array passed to an untyped
-engine parameter becomes a real Godot Array.
+their own marker as needed), and string elements are quoted so commas or
+brackets inside them stay in one element. Plain arrays keep their historical
+`[a, b]` text. `__ijr_parse_array` accepts the marker, and a marked array passed
+to an untyped engine parameter becomes a real Godot Array.
 
 An untyped (`Dyn`/`Any`/`Variant`) parameter keeps the runtime type of a
 scalar argument: int, float, bool and null arrive as themselves and strings
@@ -251,12 +252,17 @@ The interpreter is driven through generated dispatch entry points:
 
 Every engine call is a text round trip through the stream protocol. Two
 cheap wins matter in practice: single-argument helpers use `__ijr_host1()`
-(no temporary array and `__ijr_fields` loop), and a host answer is tagged
-`=` when it is a single line, so the prelude returns it without the per-byte
-decode loop. On `bench_test.tscn` (20000 property reads) this takes the
-individual-read path from roughly 1360 ms to roughly 200 ms. `engine_get_many()`
-batches several reads into one host call; it helps when each read is expensive
-but does not beat the lean single-call path for cheap properties.
+(no temporary array and `__ijr_fields` loop), and host answers *and arguments*
+are tagged `=` when they are a single line, so the prelude returns them without
+the per-byte decode loop. Measured on `bench_test.tscn` (20000 property reads)
+this takes the individual-read path from roughly 1360 ms to roughly 200 ms. On
+`bench_calls_test.tscn`, 5000 signal emissions drop from roughly 420 ms to
+250 ms and 5000 re-entrant calls with string arguments from roughly 1050 ms to
+720 ms. `engine_get_many()` batches several reads into one host call; it helps
+when each read is expensive but does not beat the lean single-call path for
+cheap properties. Re-entrant calls are dominated by the parent interpreter
+re-indexing the program for every nested run, which the module cannot avoid
+without a parent API change.
 
 ## Building and testing
 
@@ -395,6 +401,9 @@ The module's injected prelude functions and the generated dispatch entry are
 excluded from breakpoint matching because their line numbers come from their
 own sources. Breakpoints are set by the debugger (editor UI, remote protocol or
 `-b/--breakpoints file:line`), so the language needs no breakpoint virtuals.
+This Godot version's `ScriptDebugger` stores only line/source pairs, so
+conditional breakpoints are not available. Members (`mv`) work for any frame
+selected with `frame N`, not only the innermost one.
 
 The debug path is exercised headless with the local debugger:
 
