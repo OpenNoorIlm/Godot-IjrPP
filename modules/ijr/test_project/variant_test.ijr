@@ -1,0 +1,111 @@
+` @extends Node
+` Broader Variant coverage: Dictionary / Callable / RID handles, packed
+` arrays, and untyped (Dyn) arguments keeping their runtime type.
+
+class VariantTest:
+    Public int passed = 0
+    Public int failed = 0
+
+    Public func check(child: self, label: str, value: str, expected: str) -> nothing:
+        if (value == expected):
+            self.passed = self.passed + 1
+            printl("variant: PASS " + label + " = " + value)
+        else:
+            self.failed = self.failed + 1
+            printl("variant: FAIL " + label + " = " + value + " (expected " + expected + ")")
+
+    ` ---- untyped (Dyn) arguments: the bridge keeps the runtime type ----
+    Public func doubled(child: self, Dyn(value)) -> str:
+        return str(value * 2)
+
+    Public func shout(child: self, Dyn(value)) -> str:
+        return value + "!"
+
+    Public func is_true(child: self, Dyn(value)) -> str:
+        if (value):
+            return "true"
+        return "false"
+
+    ` ---- declared Dictionary parameter ----
+    Public func dict_size_of(child: self, Dictionary(d)) -> str:
+        return str(dict_size(d))
+
+    ` ---- Callable target ----
+    Public func on_ping(child: self, int(value)) -> int:
+        return value + 1
+
+    Public func _ready(child: self) -> nothing:
+        ` ===== untyped arguments =====
+        f := call_future("doubled", vint(5))
+        self.check("untyped int", future_result(f), "10")
+        f = call_future("doubled", vfloat(1.5))
+        self.check("untyped float", future_result(f), "3.000000")
+        f = call_future("shout", "hey")
+        self.check("untyped str", future_result(f), "hey!")
+        f = call_future("is_true", vbool(true))
+        self.check("untyped bool", future_result(f), "true")
+
+        ` ===== Dictionary =====
+        d := dict_new()
+        dict_set(d, "answer", vint(42))
+        dict_set(d, "name", "ijr")
+        self.check("dict size", str(dict_size(d)), "2")
+        self.check("dict int", str(dict_get_int(d, "answer")), "42")
+        self.check("dict str", dict_get(d, "name"), "ijr")
+        self.check("dict has", str(dict_has(d, "answer")), "true")
+        self.check("dict missing", str(dict_has(d, "nope")), "false")
+        keys := dict_keys(d)
+        self.check("dict keys", str(keys.size()), "2")
+        ` pass the dictionary to the engine as an untyped Variant, then read it
+        ` back: set_meta / get_meta round-trip it.
+        engine_call_on2(owner_id(), "set_meta", "cfg", str(d))
+        back := __ijr_dict(engine_call_on2(owner_id(), "get_meta", "cfg", "null"))
+        self.check("dict engine roundtrip", str(dict_get_int(back, "answer")), "42")
+        f = call_future("dict_size_of", str(d))
+        self.check("dict declared arg", future_result(f), "2")
+
+        ` ===== Callable =====
+        cb := make_callable(owner_id(), "on_ping")
+        self.check("callable valid", str(callable_valid(cb)), "true")
+        self.check("callable call", call_callable(cb, vint(41)), "42")
+        engine_call_on2(owner_id(), "connect", "tree_entered", str(cb))
+        self.check("callable connected", engine_call_on2(owner_id(), "is_connected", "tree_entered", str(cb)), "true")
+        engine_call_on2(owner_id(), "disconnect", "tree_entered", str(cb))
+
+        ` ===== RID =====
+        arm := engine_new("SpringArm3D")
+        body := engine_new("StaticBody3D")
+        rid := engine_call_on(body, "get_rid")
+        printl("variant: rid handle text starts with RID = " + str(rid.find("RID(handle=") == 0))
+        engine_call_on1(arm, "add_excluded_object", rid)
+        self.check("rid roundtrip", engine_call_on1(arm, "remove_excluded_object", rid), "true")
+        engine_call_on(body, "free")
+
+        ` ===== packed arrays =====
+        font := engine_new("SystemFont")
+        engine_set_on(font, "font_names", "[\"Sans\", \"Serif\"]")
+        names := __ijr_parse_str_array(engine_get_on(font, "font_names"))
+        self.check("packed string count", str(names.size()), "2")
+        self.check("packed string first", names[0], "Sans")
+
+        label := engine_new("Label")
+        engine_set_on(label, "tab_stops", "[12.0, 24.0]")
+        stops := __ijr_parse_float_array(engine_get_on(label, "tab_stops"))
+        self.check("packed float count", str(stops.size()), "2")
+        self.check("packed float first", str(stops[0]), "12.000000")
+
+        code := engine_new("CodeEdit")
+        engine_call_on2(code, "set_line_as_breakpoint", "0", "true")
+        breaks := __ijr_parse_int_array(engine_call_on(code, "get_breakpointed_lines"))
+        self.check("packed int count", str(breaks.size()), "1")
+        self.check("packed int first", str(breaks[0]), "0")
+
+        engine_call_on(code, "free")
+        engine_call_on(label, "free")
+        engine_call_on(arm, "free")
+
+        if (self.failed == 0):
+            printl("variant: PASS all " + str(self.passed) + " checks")
+        else:
+            printl("variant: FAIL " + str(self.failed) + " of " + str(self.passed + self.failed) + " checks")
+        engine_call_on(engine_call("get_tree"), "quit")

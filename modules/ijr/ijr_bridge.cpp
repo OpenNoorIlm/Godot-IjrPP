@@ -111,6 +111,25 @@ static int _consumed_arg_count(const Ijr::FuncDecl &p_func, int p_argcount) {
 	return slots;
 }
 
+// Declared Ijr type of each argument slot the dispatch reads, in order.
+static Vector<const Ijr::TypeNode *> _slot_types(const Ijr::FuncDecl &p_func, int p_argcount) {
+	Vector<const Ijr::TypeNode *> out;
+	int slot = 0;
+	for (const Ijr::ParamNode &param : p_func.params) {
+		if (param.kind == Ijr::ParamKind::Self) {
+			continue;
+		}
+		const int count = param.kind == Ijr::ParamKind::Grouped ? (int)param.group.size() : param.is_variadic ? p_argcount - slot : 1;
+		for (int i = 0; i < count && slot < p_argcount; i++, slot++) {
+			out.push_back(&param.type);
+		}
+		if (param.is_variadic) {
+			break;
+		}
+	}
+	return out;
+}
+
 // Ijr type name -> Variant type (for arguments coming from the engine).
 static Variant::Type _ijr_param_type(const Ijr::TypeNode &p_type) {
 	if (p_type.names.empty()) {
@@ -172,6 +191,27 @@ static String _arg_expression(const Ijr::TypeNode &p_type) {
 	}
 	if (name == "Projection") {
 		return "projection(__ijr_next_arg())";
+	}
+	if (name == "Dictionary") {
+		return "__ijr_dict(__ijr_next_arg())";
+	}
+	if (name == "Callable") {
+		return "__ijr_callable(__ijr_next_arg())";
+	}
+	if (name == "RID") {
+		return "__ijr_rid(__ijr_next_arg())";
+	}
+	if (name == "PackedStringArray") {
+		return "__ijr_parse_str_array(__ijr_next_arg())";
+	}
+	if (name == "PackedInt32Array" || name == "PackedInt64Array" || name == "PackedByteArray") {
+		return "__ijr_parse_int_array(__ijr_next_arg())";
+	}
+	if (name == "PackedFloat32Array" || name == "PackedFloat64Array") {
+		return "__ijr_parse_float_array(__ijr_next_arg())";
+	}
+	if (name == "Dyn" || name == "Any" || name == "Variant") {
+		return "__ijr_variant(__ijr_next_arg())";
 	}
 	return "__ijr_next_arg()";
 }
@@ -1038,6 +1078,18 @@ class Projection:
     Public float wz = 0.0
     Public float ww = 0.0
 
+` ==== opaque values ====
+` Dictionary, Callable and RID cannot be expressed as Ijr scalars, so the
+` bridge keeps the real Godot value and hands the script a handle.
+class Dict:
+    Public str handle = ""
+
+class Callable:
+    Public str handle = ""
+
+class Rid:
+    Public str handle = ""
+
 func __ijr_at(numbers: array[float], int(index)) -> float:
     if (index < numbers.size()):
         return numbers[index]
@@ -1178,6 +1230,165 @@ func __ijr_body(text: str, prefix: str) -> str:
     if (body.find("(") == 0):
         body = body.substr(1, body.size() - 2)
     return body
+
+` ==== array and handle parsing ====
+func __ijr_unquote(text: str) -> str:
+    t := __ijr_trim(text)
+    if (t.size() >= 2):
+        if (int(t[0]) == 34 and int(t[t.size() - 1]) == 34):
+            t = t.substr(1, t.size() - 2)
+    return t
+
+` Top-level elements of `[a, b, [c, d]]` (quotes and nesting respected).
+func __ijr_parse_array(text: str) -> array[str]:
+    body := __ijr_trim(text)
+    if (body.size() >= 2):
+        if (int(body[0]) == 91 and int(body[body.size() - 1]) == 93):
+            body = body.substr(1, body.size() - 2)
+    parts := []
+    if (__ijr_trim(body) == ""):
+        return parts
+    depth := 0
+    quoted := false
+    start := 0
+    for (int i = 0; i <= body.size(); i++):
+        code := 0
+        if (i < body.size()):
+            code = int(body[i])
+        if (code == 34):
+            quoted = quoted == false
+        if (quoted == false):
+            if (code == 91 or code == 40 or code == 123):
+                depth = depth + 1
+            if (code == 93 or code == 41 or code == 125):
+                depth = depth - 1
+        if (i == body.size() or (quoted == false and depth == 0 and code == 44)):
+            parts.push_back(__ijr_trim(body.substr(start, i - start)))
+            start = i + 1
+    return parts
+
+func __ijr_parse_str_array(text: str) -> array[str]:
+    parts := __ijr_parse_array(text)
+    items := []
+    for (int i = 0; i < parts.size(); i++):
+        items.push_back(__ijr_unquote(parts[i]))
+    return items
+
+func __ijr_parse_int_array(text: str) -> array[int]:
+    parts := __ijr_parse_array(text)
+    items := []
+    for (int i = 0; i < parts.size(); i++):
+        items.push_back(int(__ijr_unquote(parts[i])))
+    return items
+
+func __ijr_parse_float_array(text: str) -> array[float]:
+    parts := __ijr_parse_array(text)
+    items := []
+    for (int i = 0; i < parts.size(); i++):
+        items.push_back(float(__ijr_unquote(parts[i])))
+    return items
+
+` Extract the number from `Type(handle=N)` (a bare number is accepted too).
+func __ijr_handle(text: str) -> str:
+    t := __ijr_trim(text)
+    at := t.find("handle=")
+    if (at >= 0):
+        t = t.substr(at + 7, t.size() - at - 7)
+    digits := ""
+    for (int i = 0; i < t.size(); i++):
+        c := int(t[i])
+        if (c >= 48 and c <= 57):
+            digits = digits + t[i]
+        else:
+            if (digits != ""):
+                return digits
+    return digits
+
+func __ijr_dict(text: str) -> Dict:
+    d := Dict()
+    d.handle = __ijr_handle(text)
+    return d
+
+func __ijr_callable(text: str) -> Callable:
+    c := Callable()
+    c.handle = __ijr_handle(text)
+    return c
+
+func __ijr_rid(text: str) -> Rid:
+    r := Rid()
+    r.handle = __ijr_handle(text)
+    return r
+
+` Untyped (Dyn) argument: restore the runtime type the bridge encoded.
+func __ijr_variant(text: str) -> Dyn:
+    if (text.find("::int::") == 0):
+        return int(text.substr(7, text.size() - 7))
+    if (text.find("::float::") == 0):
+        return float(text.substr(9, text.size() - 9))
+    if (text.find("::bool::") == 0):
+        return text.substr(8, text.size() - 8) == "true"
+    if (text.find("::str::") == 0):
+        return text.substr(7, text.size() - 7)
+    if (text == "::null::"):
+        return null
+    if (text.find("Dict(handle=") == 0):
+        return __ijr_dict(text)
+    if (text.find("Callable(handle=") == 0):
+        return __ijr_callable(text)
+    if (text.find("RID(handle=") == 0):
+        return __ijr_rid(text)
+    return text
+
+` ==== Dictionary handles ====
+func dict_new() -> Dict:
+    d := Dict()
+    d.handle = __ijr_host("dict_new", "")
+    return d
+
+func dict_get(d: Dict, key: str) -> str:
+    return __ijr_host("dict_get", __ijr_fields([d.handle, key]))
+
+func dict_get_int(d: Dict, key: str) -> int:
+    return int(dict_get(d, key))
+
+func dict_get_float(d: Dict, key: str) -> float:
+    return float(dict_get(d, key))
+
+func dict_set(d: Dict, key: str, value: str) -> nothing:
+    __ijr_host("dict_set", __ijr_fields([d.handle, key, value]))
+
+func dict_has(d: Dict, key: str) -> bool:
+    return __ijr_host("dict_has", __ijr_fields([d.handle, key])) == "true"
+
+func dict_keys(d: Dict) -> array[str]:
+    return __ijr_parse_str_array(__ijr_host("dict_keys", __ijr_fields([d.handle])))
+
+func dict_values(d: Dict) -> array[str]:
+    return __ijr_parse_str_array(__ijr_host("dict_values", __ijr_fields([d.handle])))
+
+func dict_size(d: Dict) -> int:
+    return int(__ijr_host("dict_size", __ijr_fields([d.handle])))
+
+func dict_erase(d: Dict, key: str) -> nothing:
+    __ijr_host("dict_erase", __ijr_fields([d.handle, key]))
+
+func dict_clear(d: Dict) -> nothing:
+    __ijr_host("dict_clear", __ijr_fields([d.handle]))
+
+` ==== Callable handles ====
+func make_callable(target: str, method: str) -> Callable:
+    c := Callable()
+    c.handle = __ijr_host("make_callable", __ijr_fields([target, method]))
+    return c
+
+func callable_valid(c: Callable) -> bool:
+    return __ijr_host("callable_valid", __ijr_fields([c.handle])) == "true"
+
+func call_callable(c: Callable, values: str...) -> str:
+    all := [c.handle]
+    for (int i = 0; i < values.size(); i++):
+        all.push_back(str(values[i]))
+    return __ijr_host("call_callable", __ijr_fields(all))
 
 func vec2(text: str) -> Vec2:
     parts := __ijr_split(__ijr_body(text, "Vec2("), 44)
@@ -1593,8 +1804,8 @@ static Variant _parse_builtin_text(const String &p_text, Variant::Type p_type) {
 	}
 }
 
-// Godot Variant -> text handed to the Ijr side.
-static String _variant_to_text(const Variant &p_value) {
+// Godot Variant -> text handed to the Ijr side (plain scalar/vector form).
+static String _variant_to_text_basic(const Variant &p_value) {
 	switch (p_value.get_type()) {
 		case Variant::NIL:
 			return "null";
@@ -1626,6 +1837,75 @@ static String _variant_to_text(const Variant &p_value) {
 	}
 }
 
+// Extract the id from `Type(handle=N)` (also accepts a bare number).
+static int _parse_handle_id(const String &p_text) {
+	const int at = p_text.find("handle=");
+	String number = at >= 0 ? p_text.substr(at + 7) : p_text;
+	String digits;
+	for (int i = 0; i < number.length(); i++) {
+		const char32_t c = number[i];
+		if (c < '0' || c > '9') {
+			break;
+		}
+		digits += c;
+	}
+	return digits.is_empty() ? -1 : digits.to_int();
+}
+
+int IjrInterpreterBridge::_store_handle(const Variant &p_value) {
+	const int id = next_value_handle++;
+	value_handles[id] = p_value;
+	return id;
+}
+
+const Variant *IjrInterpreterBridge::_value_handle(const String &p_text) const {
+	const int id = _parse_handle_id(p_text);
+	std::map<int, Variant>::const_iterator it = value_handles.find(id);
+	return it == value_handles.end() ? nullptr : &it->second;
+}
+
+// Member form: opaque types become handles.
+String IjrInterpreterBridge::_variant_to_text(const Variant &p_value) {
+	switch (p_value.get_type()) {
+		case Variant::DICTIONARY:
+			return vformat("Dict(handle=%d)", _store_handle(p_value));
+		case Variant::CALLABLE:
+			return vformat("Callable(handle=%d)", _store_handle(p_value));
+		case Variant::RID:
+			return vformat("RID(handle=%d)", _store_handle(p_value));
+		default:
+			return _variant_to_text_basic(p_value);
+	}
+}
+
+// Untyped parameter: keep the runtime type with a marker the prelude decodes.
+String IjrInterpreterBridge::_variant_to_text_typed(const Variant &p_value) {
+	switch (p_value.get_type()) {
+		case Variant::NIL:
+			return "::null::";
+		case Variant::BOOL:
+			return String("::bool::") + (p_value.operator bool() ? "true" : "false");
+		case Variant::INT:
+			return "::int::" + itos((int64_t)p_value);
+		case Variant::FLOAT:
+			return "::float::" + String::num((double)p_value, 6);
+		case Variant::STRING:
+			return "::str::" + String(p_value);
+		case Variant::STRING_NAME:
+			return "::str::" + String(p_value);
+		default:
+			return _variant_to_text(p_value);
+	}
+}
+
+String IjrInterpreterBridge::_arg_text(const Variant &p_value, const Ijr::TypeNode &p_type) {
+	const String name = p_type.names.empty() ? String() : String::utf8(p_type.names[0].c_str());
+	if (name.is_empty() || name == "Dyn" || name == "Any" || name == "Variant") {
+		return _variant_to_text_typed(p_value);
+	}
+	return _variant_to_text(p_value);
+}
+
 Object *IjrInterpreterBridge::_resolve_handle(const std::string &p_handle) const {
 	if (p_handle.empty() || p_handle == "self" || p_handle == "owner") {
 		return owner;
@@ -1637,13 +1917,57 @@ Object *IjrInterpreterBridge::_resolve_handle(const std::string &p_handle) const
 	return ObjectDB::get_instance(id);
 }
 
+// Split `[a, b, [c, d]]` into its top-level elements (quotes and nested
+// brackets are respected). The brackets themselves are dropped.
+static Array _parse_array_text(const String &p_text);
+static Vector<String> _split_text_elements(const String &p_text) {
+	Vector<String> out;
+	String text = p_text.strip_edges();
+	if (text.begins_with("[") && text.ends_with("]")) {
+		text = text.substr(1, text.length() - 2);
+	}
+	if (text.strip_edges().is_empty()) {
+		return out;
+	}
+	int depth = 0;
+	bool quoted = false;
+	int start = 0;
+	for (int i = 0; i <= text.length(); i++) {
+		const char32_t c = i < text.length() ? text[i] : 0;
+		if (c == '"') {
+			quoted = !quoted;
+		}
+		if (!quoted) {
+			if (c == '[' || c == '(' || c == '{') {
+				depth++;
+			} else if (c == ']' || c == ')' || c == '}') {
+				depth--;
+			}
+		}
+		if (i == text.length() || (!quoted && depth == 0 && c == ',')) {
+			out.push_back(text.substr(start, i - start).strip_edges());
+			start = i + 1;
+		}
+	}
+	return out;
+}
+
+static String _unquote_text(const String &p_text) {
+	String text = p_text.strip_edges();
+	if (text.length() >= 2 && text.begins_with("\"") && text.ends_with("\"")) {
+		text = text.substr(1, text.length() - 2);
+	}
+	return text.replace("\\\"", "\"").replace("\\\\", "\\");
+}
+
 // Text from Ijr -> Variant, converted to the declared type when known.
 Variant IjrInterpreterBridge::_text_to_variant(const String &p_text, Variant::Type p_type) const {
 	switch (p_type) {
 		case Variant::NIL:
 			// Untyped (Variant) parameter: keep the text, only an explicit
 			// "null" becomes nil (set_meta() would erase on nil). The vint/
-			// vfloat/vbool/vstr/vnull prelude helpers add an explicit type.
+			// vfloat/vbool/vstr/vnull prelude helpers add an explicit type,
+			// and opaque values cross as resolvable handles.
 			if (p_text == "null") {
 				return Variant();
 			}
@@ -1661,6 +1985,12 @@ Variant IjrInterpreterBridge::_text_to_variant(const String &p_text, Variant::Ty
 			}
 			if (p_text == "::null::") {
 				return Variant();
+			}
+			if (p_text.begins_with("Dict(handle=") || p_text.begins_with("Callable(handle=") || p_text.begins_with("RID(handle=")) {
+				const Variant *value = _value_handle(p_text);
+				if (value) {
+					return *value;
+				}
 			}
 			return Variant(p_text);
 		case Variant::BOOL:
@@ -1681,6 +2011,56 @@ Variant IjrInterpreterBridge::_text_to_variant(const String &p_text, Variant::Ty
 				return Variant();
 			}
 			return Variant(object);
+		}
+		case Variant::DICTIONARY:
+		case Variant::CALLABLE:
+		case Variant::RID: {
+			const Variant *value = _value_handle(p_text);
+			return value ? *value : Variant();
+		}
+		case Variant::ARRAY:
+			return _parse_array_text(p_text);
+		case Variant::PACKED_BYTE_ARRAY: {
+			PackedByteArray out;
+			for (const String &part : _split_text_elements(p_text)) {
+				out.push_back((uint8_t)_unquote_text(part).to_int());
+			}
+			return out;
+		}
+		case Variant::PACKED_INT32_ARRAY: {
+			PackedInt32Array out;
+			for (const String &part : _split_text_elements(p_text)) {
+				out.push_back((int32_t)_unquote_text(part).to_int());
+			}
+			return out;
+		}
+		case Variant::PACKED_INT64_ARRAY: {
+			PackedInt64Array out;
+			for (const String &part : _split_text_elements(p_text)) {
+				out.push_back((int64_t)_unquote_text(part).to_int());
+			}
+			return out;
+		}
+		case Variant::PACKED_FLOAT32_ARRAY: {
+			PackedFloat32Array out;
+			for (const String &part : _split_text_elements(p_text)) {
+				out.push_back((float)_unquote_text(part).to_float());
+			}
+			return out;
+		}
+		case Variant::PACKED_FLOAT64_ARRAY: {
+			PackedFloat64Array out;
+			for (const String &part : _split_text_elements(p_text)) {
+				out.push_back((double)_unquote_text(part).to_float());
+			}
+			return out;
+		}
+		case Variant::PACKED_STRING_ARRAY: {
+			PackedStringArray out;
+			for (const String &part : _split_text_elements(p_text)) {
+				out.push_back(_unquote_text(part));
+			}
+			return out;
 		}
 		case Variant::VECTOR2:
 		case Variant::VECTOR3:
@@ -1844,7 +2224,6 @@ bool IjrInterpreterBridge::_step_coop(const std::shared_ptr<IjrCoopCall> &p_call
 }
 
 // Defined with the value marshalling below; used by a finished async run.
-static Variant _decode_return(const std::string &p_payload, const Ijr::TypeNode &p_type);
 
 void IjrInterpreterBridge::_finish_coop(const std::shared_ptr<IjrCoopCall> &p_call) {
 	if (!p_call || p_call->finished) {
@@ -2382,6 +2761,122 @@ std::string IjrInterpreterBridge::_handle_host_op(const std::string &p_op, const
 		it->second->waiters.push_back(call->run.bindAwaitable("__ijr_await"));
 		return "";
 	}
+	if (p_op == "dict_new") {
+		return _ss(itos(_store_handle(Dictionary())));
+	}
+	if (p_op == "dict_get" || p_op == "dict_has" || p_op == "dict_erase") {
+		if (fields.size() < 2) {
+			return "";
+		}
+		const Variant *handle = _value_handle(_gs(fields[0]));
+		if (!handle || handle->get_type() != Variant::DICTIONARY) {
+			return p_op == "dict_has" ? "false" : "";
+		}
+		Dictionary dict = *handle;
+		const Variant key(_gs(fields[1]));
+		if (p_op == "dict_has") {
+			return dict.has(key) ? "true" : "false";
+		}
+		if (p_op == "dict_erase") {
+			dict.erase(key);
+			return "";
+		}
+		return dict.has(key) ? _ss(_variant_to_text(dict[key])) : "";
+	}
+	if (p_op == "dict_set") {
+		if (fields.size() < 3) {
+			return "";
+		}
+		const Variant *handle = _value_handle(_gs(fields[0]));
+		if (!handle || handle->get_type() != Variant::DICTIONARY) {
+			return "";
+		}
+		Dictionary dict = *handle;
+		dict[Variant(_gs(fields[1]))] = _text_to_variant(_gs(fields[2]), Variant::NIL);
+		return "";
+	}
+	if (p_op == "dict_size") {
+		const Variant *handle = fields.empty() ? nullptr : _value_handle(_gs(fields[0]));
+		if (!handle || handle->get_type() != Variant::DICTIONARY) {
+			return "0";
+		}
+		return _ss(itos(Dictionary(*handle).size()));
+	}
+	if (p_op == "dict_clear") {
+		const Variant *handle = fields.empty() ? nullptr : _value_handle(_gs(fields[0]));
+		if (handle && handle->get_type() == Variant::DICTIONARY) {
+			Dictionary(*handle).clear();
+		}
+		return "";
+	}
+	if (p_op == "dict_keys" || p_op == "dict_values") {
+		const Variant *handle = fields.empty() ? nullptr : _value_handle(_gs(fields[0]));
+		if (!handle || handle->get_type() != Variant::DICTIONARY) {
+			return "[]";
+		}
+		const Dictionary dict = *handle;
+		String out = "[";
+		bool first = true;
+		for (const KeyValue<Variant, Variant> &entry : dict) {
+			if (!first) {
+				out += ", ";
+			}
+			first = false;
+			out += _variant_to_text(p_op == "dict_keys" ? entry.key : entry.value);
+		}
+		return _ss(out + "]");
+	}
+	if (p_op == "make_callable") {
+		if (fields.size() < 2) {
+			return "";
+		}
+		Object *target = _resolve_handle(fields[0]);
+		if (!target) {
+			return "";
+		}
+		const Callable callable(target, _gs(fields[1]));
+		return _ss(itos(_store_handle(callable)));
+	}
+	if (p_op == "callable_valid") {
+		const Variant *handle = fields.empty() ? nullptr : _value_handle(_gs(fields[0]));
+		if (!handle || handle->get_type() != Variant::CALLABLE) {
+			return "false";
+		}
+		return Callable(*handle).is_valid() ? "true" : "false";
+	}
+	if (p_op == "call_callable") {
+		if (fields.empty()) {
+			return "";
+		}
+		const Variant *handle = _value_handle(_gs(fields[0]));
+		if (!handle || handle->get_type() != Variant::CALLABLE) {
+			return "";
+		}
+		const Callable callable = *handle;
+		if (!callable.is_valid()) {
+			return "";
+		}
+		// Arguments have no declared types here: strings unless the script
+		// wraps them with vint()/vfloat()/... or passes another handle.
+		std::vector<Variant> values;
+		values.reserve(fields.size() - 1);
+		for (size_t i = 1; i < fields.size(); i++) {
+			values.push_back(_text_to_variant(_gs(fields[i]), Variant::NIL));
+		}
+		std::vector<const Variant *> argptrs;
+		argptrs.reserve(values.size());
+		for (const Variant &value : values) {
+			argptrs.push_back(&value);
+		}
+		Variant ret;
+		Callable::CallError error;
+		callable.callp(argptrs.empty() ? nullptr : argptrs.data(), (int)argptrs.size(), ret, error);
+		if (error.error != Callable::CallError::CALL_OK) {
+			ERR_PRINT("Ijr: call_callable failed.");
+			return "";
+		}
+		return _ss(_variant_to_text(ret));
+	}
 	if (p_op == "emit_later") {
 		// Test helper: the host source emits the signal after a delay. (The
 		// Godot main loop cannot advance while the interpreter blocks.)
@@ -2515,7 +3010,7 @@ static Array _parse_array_text(const String &p_text) {
 }
 
 // Result payload -> Variant, following the function's declared return type.
-static Variant _decode_return(const std::string &p_payload, const Ijr::TypeNode &p_type) {
+Variant IjrInterpreterBridge::_decode_return(const std::string &p_payload, const Ijr::TypeNode &p_type) {
 	const String type_name = p_type.names.empty() ? String() : _gs(p_type.names[0]);
 	const String text = _gs(p_payload);
 
@@ -2536,8 +3031,8 @@ static Variant _decode_return(const std::string &p_payload, const Ijr::TypeNode 
 	}
 	const Variant::Type builtin = Variant::get_type_by_name(type_name);
 	if (builtin != Variant::VARIANT_MAX && builtin != Variant::NIL && builtin != Variant::OBJECT) {
-		const Variant converted = _parse_builtin_text(text, builtin);
-		if (converted.get_type() != Variant::NIL) {
+		const Variant converted = _text_to_variant(text, builtin);
+		if (converted.get_type() != Variant::NIL || builtin == Variant::NIL) {
 			return converted;
 		}
 	}
@@ -2604,8 +3099,10 @@ std::shared_ptr<IjrCoopCall> IjrInterpreterBridge::_create_coop_call(const Strin
 		// Only the arguments the dispatch reads: leftover lines would be
 		// consumed by a later inputl() (e.g. an engine call answer).
 		const int consumed = _consumed_arg_count(*p_function.decl, p_argcount);
+		const Vector<const Ijr::TypeNode *> slot_types = _slot_types(*p_function.decl, consumed);
 		for (int i = 0; i < consumed; i++) {
-			call->input.push_line(_ss(_encode_bytes(_variant_to_text(*p_args[i]))));
+			const String text = i < slot_types.size() ? _arg_text(*p_args[i], *slot_types[i]) : _variant_to_text(*p_args[i]);
+			call->input.push_line(_ss(_encode_bytes(text)));
 		}
 	}
 
@@ -2753,8 +3250,10 @@ Variant IjrInterpreterBridge::_call_impl(const StringName &p_method, const Varia
 		// Only the arguments the dispatch reads: leftover lines would be
 		// consumed by a later inputl() (e.g. an engine call answer).
 		const int consumed = _consumed_arg_count(*function.decl, p_argcount);
+		const Vector<const Ijr::TypeNode *> slot_types = _slot_types(*function.decl, consumed);
 		for (int i = 0; i < consumed; i++) {
-			input.push_line(_ss(_encode_bytes(_variant_to_text(*p_args[i]))));
+			const String text = i < slot_types.size() ? _arg_text(*p_args[i], *slot_types[i]) : _variant_to_text(*p_args[i]);
+			input.push_line(_ss(_encode_bytes(text)));
 		}
 	}
 	IjrHostOutputBuffer output;
@@ -2805,7 +3304,7 @@ Variant IjrInterpreterBridge::_call_impl(const StringName &p_method, const Varia
 }
 
 String IjrInterpreterBridge::variant_to_text(const Variant &p_value) {
-	return _variant_to_text(p_value);
+	return _variant_to_text_basic(p_value);
 }
 
 Variant IjrInterpreterBridge::text_to_variant(const String &p_text, Variant::Type p_type) const {

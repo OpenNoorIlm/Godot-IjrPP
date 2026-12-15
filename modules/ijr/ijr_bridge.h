@@ -44,6 +44,7 @@ namespace Ijr {
 struct FuncDecl;
 struct FrameInfo;
 struct Program;
+struct TypeNode;
 class Interpreter;
 } // namespace Ijr
 
@@ -133,6 +134,10 @@ private:
 	// Handles for call_future(): scripts hold the id and poll/await it.
 	std::map<int, std::shared_ptr<IjrFuture>> futures;
 	int next_future_id = 1;
+	// Opaque Values that cannot be expressed as Ijr scalars (Dictionary,
+	// Callable, RID) are kept here and cross as a typed handle.
+	std::map<int, Variant> value_handles;
+	int next_value_handle = 1;
 
 	// Dispatch entry points are parsed once per (function, argument count)
 	// and then moved in and out of the script's program around each run.
@@ -165,6 +170,14 @@ private:
 	std::shared_ptr<IjrCoopCall> _create_coop_call(const StringName &p_method, const Function &p_function, Ijr::FuncDecl *p_dispatch, const Variant **p_args, int p_argcount, const Variant &p_callback);
 	void _invoke_async_callback(const Variant &p_callback, const Variant &p_value);
 	void _complete_future(int p_id, const Variant &p_value);
+	// Value conversion that also handles opaque types (Dictionary, Callable,
+	// RID) by storing them and crossing them as `Type(handle=N)`.
+	String _variant_to_text(const Variant &p_value);
+	String _variant_to_text_typed(const Variant &p_value);
+	String _arg_text(const Variant &p_value, const Ijr::TypeNode &p_type);
+	Variant _decode_return(const std::string &p_payload, const Ijr::TypeNode &p_type);
+	int _store_handle(const Variant &p_value);
+	const Variant *_value_handle(const String &p_text) const;
 	void _on_pause(const Ijr::FrameInfo &p_info);
 	void _report_errors(const String &p_errors);
 	Object *_resolve_handle(const std::string &p_handle) const;

@@ -153,6 +153,9 @@ Injected into every script:
 | `await_signal_cb(target, signal, callback)` | one-shot wait that calls an Ijr function when the signal fires |
 | `emit_later(target, signal, delay_ms, value)` | test helper: emit a signal after a delay |
 | `vint/vfloat/vbool/vstr/vnull(value)` | typed value for an engine method's `Variant` parameter |
+| `dict_new()` / `dict_get(d, key)` / `dict_set(d, key, value)` | Dictionary handle operations (`dict_has`, `dict_keys`, `dict_values`, `dict_size`, `dict_erase`, `dict_clear`) |
+| `make_callable(target, method)` / `call_callable(c, args...)` | Callable handle: build one from an object + method and invoke it |
+| `__ijr_parse_str_array/int/float(text)` | convert packed-array text to an Ijr array |
 | `call_async(method, callback, args...)` | run a method asynchronously; the callback gets its return value when it completes |
 | `call_future(method, args...)` | run a method asynchronously; returns a handle to poll (`future_done`/`future_result`) or `await` (`await_future`) |
 | `vec2(text)` / `vec3(text)` / `color(text)` | parse engine text into a vector object |
@@ -184,6 +187,33 @@ They are used everywhere a Godot built-in value crosses the boundary:
 The names `Vec2`, `Vec3`, `Color`, `Rect2`, `Transform2D`, `Transform3D`,
 `AABB`, `Quaternion`, `Basis`, `Plane` and `Projection` are reserved by the
 module.
+
+## Dictionary, Callable, RID and packed arrays
+
+`Dictionary`, `Callable` and `RID` are opaque Godot values. The bridge keeps
+the real value and hands the script a handle, so mutations are visible on the
+Godot side:
+
+- `Dict(handle)` with `dict_new()`, `dict_get`/`dict_get_int`/`dict_get_float`,
+  `dict_set`, `dict_has`, `dict_keys`, `dict_values`, `dict_size`,
+  `dict_erase` and `dict_clear`. Keys are strings.
+- `Callable(handle)` with `make_callable(target, method)`, `callable_valid` and
+  `call_callable(callable, args...)`.
+- `Rid(handle)` for RID arguments and results (e.g. `get_rid()`).
+
+`__ijr_dict(text)`, `__ijr_callable(text)` and `__ijr_rid(text)` rebuild a
+handle from its text form (also done automatically for declared
+`Dictionary`/`Callable`/`RID` arguments).
+
+Packed arrays cross as Ijr arrays: `PackedStringArray` as `array[str]`,
+`PackedInt32Array`/`PackedInt64Array`/`PackedByteArray` as `array[int]`, and
+`PackedFloat32Array`/`PackedFloat64Array` as `array[float]`. The
+`__ijr_parse_str_array`/`__ijr_parse_int_array`/`__ijr_parse_float_array`
+helpers convert the text form.
+
+An untyped (`Dyn`/`Any`/`Variant`) parameter keeps the runtime type of a
+scalar argument: int, float, bool and null arrive as themselves and strings
+stay strings (the bridge marks them, and `__ijr_variant` decodes the marker).
 
 ## Execution model
 
@@ -453,10 +483,16 @@ listed as locals.
 - The interpreter has no host-callback hook: engine access goes through the
   stream protocol, which costs a few conversions per call.
 - Godot class and pointer members stay Ijr-only (not script properties).
-- Other built-in Variant types (Rect2, Transform3D, ...) still cross as text;
-  only Vector2/Vector3/Color have Ijr object representations.
-- A `Variant`-typed engine argument is text unless wrapped with
-  `vint`/`vfloat`/`vbool`/`vstr`/`vnull`.
+- `Dictionary`, `Callable` and `RID` cross as handles; an Array that contains
+  them still crosses as plain text (only direct values are converted).
+- Dictionary keys are strings, and values passed to `dict_set` are text
+  unless wrapped with `vint`/`vfloat`/`vbool`/`vstr`/`vnull` or a handle.
+- An untyped engine argument coming from Ijr is still text unless wrapped with
+  `vint`/`vfloat`/`vbool`/`vstr`/`vnull`; the reverse direction (engine -> Ijr)
+  keeps the runtime type.
+- This Godot version's `EditorLanguage` has no hover-documentation hook;
+  go-to-definition (`lookup_code`) covers classes, members, functions, locals
+  and parameters.
 
 ## Parent-repo asks that remain
 

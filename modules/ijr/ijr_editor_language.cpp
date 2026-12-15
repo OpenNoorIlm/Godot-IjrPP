@@ -143,6 +143,145 @@ int _find_decl_line(const String &p_source, const String &p_needle) {
 	return -1;
 }
 
+// Whole-word search (an identifier boundary on both sides).
+bool _contains_word(const String &p_line, const String &p_word, int &r_pos) {
+	int pos = 0;
+	while ((pos = p_line.find(p_word, pos)) >= 0) {
+		const bool left_ok = pos == 0 || !_is_identifier_char(p_line[pos - 1]);
+		const int end = pos + p_word.length();
+		const bool right_ok = end >= p_line.length() || !_is_identifier_char(p_line[end]);
+		if (left_ok && right_ok) {
+			r_pos = pos;
+			return true;
+		}
+		pos = end;
+	}
+	return false;
+}
+
+bool _is_statement_keyword(const String &p_word) {
+	static const char *const keywords[] = {
+		"return", "if", "else", "while", "for", "in", "and", "or", "not", "await",
+		"printl", "print", "break", "continue", "delete", "new", "self", "null",
+		"true", "false", "Public", "Private", "Protected", "Static", "const", "ref",
+		"out", "var", "let", "func", "class", "signal", "using", "namespace",
+	};
+	for (const char *keyword : keywords) {
+		if (p_word == keyword) {
+			return true;
+		}
+	}
+	return false;
+}
+
+struct LocalDecl {
+	bool found = false;
+	String type;
+	String value;
+	String kind;
+};
+
+// Recognizes `x := e`, `x: Type = e`, `Type x = e` and `for (Type x ...)`.
+LocalDecl _local_decl_in_line(const String &p_line, const String &p_symbol) {
+	LocalDecl decl;
+	int pos = 0;
+	if (!_contains_word(p_line, p_symbol, pos)) {
+		return decl;
+	}
+	const String before = p_line.substr(0, pos).strip_edges();
+	const String rest = p_line.substr(pos + p_symbol.length()).strip_edges();
+	if (rest.begins_with(":=")) {
+		decl.found = true;
+		decl.type = "inferred";
+		decl.value = rest.substr(2).strip_edges();
+		decl.kind = "local variable";
+		return decl;
+	}
+	if (rest.begins_with(":") && !rest.begins_with("::")) {
+		String type = rest.substr(1).strip_edges();
+		const int eq = type.find("=");
+		if (eq >= 0) {
+			decl.value = type.substr(eq + 1).strip_edges();
+			type = type.substr(0, eq).strip_edges();
+		}
+		decl.found = true;
+		decl.type = type;
+		decl.kind = "local variable";
+		return decl;
+	}
+	// `Type x` - the token before the name is the type.
+	int start = before.length();
+	while (start > 0 && _is_identifier_char(before[start - 1])) {
+		start--;
+	}
+	const String type = before.substr(start);
+	if (!type.is_empty() && !_is_statement_keyword(type) && !before.ends_with(".") && !before.ends_with("(")) {
+		decl.found = true;
+		decl.type = type;
+		if (rest.begins_with("=")) {
+			decl.value = rest.substr(1).strip_edges();
+		}
+		decl.kind = "local variable";
+	}
+	return decl;
+}
+
+// Line (1-based) of the function containing `p_line`, or -1.
+int _enclosing_function_line(const Vector<String> &p_lines, int p_line) {
+	for (int i = MIN(p_line, p_lines.size()) - 1; i >= 0; i--) {
+		const String stripped = p_lines[i].strip_edges();
+		if (stripped.begins_with("`")) {
+			continue;
+		}
+		if (stripped.find("func ") >= 0) {
+			return i + 1;
+		}
+	}
+	return -1;
+}
+
+// Parameter part of a signature: `child: self`, `int(step)`, `str(name)...`.
+LocalDecl _param_decl_in_part(const String &p_part, const String &p_symbol) {
+	LocalDecl decl;
+	String part = p_part.strip_edges();
+	if (part.is_empty() || part == "child: self") {
+		return decl;
+	}
+	String type;
+	String name;
+	const int colon = part.find(":");
+	if (colon >= 0) {
+		type = part.substr(colon + 1).strip_edges();
+		part = part.substr(0, colon).strip_edges();
+	}
+	const int paren = part.find("(");
+	if (paren >= 0) {
+		if (type.is_empty()) {
+			type = part.substr(0, paren).strip_edges();
+		}
+		part = part.substr(paren + 1, part.length() - paren - 2);
+	}
+	int name_pos = 0;
+	if (!_contains_word(part, p_symbol, name_pos)) {
+		return decl;
+	}
+	int start = name_pos;
+	while (start > 0 && _is_identifier_char(part[start - 1])) {
+		start--;
+	}
+	int end = name_pos;
+	while (end < part.length() && _is_identifier_char(part[end])) {
+		end++;
+	}
+	if (part.substr(start, end - start) != p_symbol) {
+		return decl;
+	}
+	decl.found = true;
+	decl.type = type;
+	decl.kind = "parameter";
+	return decl;
+}
+
 String _signature(const IjrPublicFunction &p_function) {
 	String signature = p_function.name + "(";
 	// Just the parameter declarations, in order: "str(target), int(value)".
@@ -351,6 +490,76 @@ Error IjrEditorLanguage::lookup_code(const String &p_code, const String &p_symbo
 		return OK;
 	}
 
+	// Local variables and parameters (go-to-definition inside a function).
+	{
+		const int cursor_line = p_code.substr(0, cursor >= 0 ? cursor : p_code.length()).count("\n") + 1;
+		const Vector<String> lines = p_code.split("\n");
+		const int func_line = _enclosing_function_line(lines, cursor_line);
+
+		LocalDecl best;
+		int best_line = -1;
+		if (func_line > 0) {
+			// Parameters: the signature may span lines; join until the
+			// parentheses balance.
+			String signature;
+			int depth = 0;
+			for (int i = func_line - 1; i < lines.size(); i++) {
+				signature += lines[i] + "\n";
+				for (int c = 0; c < lines[i].length(); c++) {
+					if (lines[i][c] == '(') {
+						depth++;
+					} else if (lines[i][c] == ')') {
+						depth--;
+					}
+				}
+				if (depth == 0 && signature.contains("(")) {
+					break;
+				}
+			}
+			const int open = signature.find("(");
+			const int close = signature.rfind(")");
+			if (open >= 0 && close > open) {
+				const String params = signature.substr(open + 1, close - open - 1);
+				int part_start = 0;
+				int part_depth = 0;
+				for (int i = 0; i <= params.length(); i++) {
+					const char32_t c = i < params.length() ? params[i] : 0;
+					if (c == '(' || c == '[' || c == '<') {
+						part_depth++;
+					} else if (c == ')' || c == ']' || c == '>') {
+						part_depth--;
+					}
+					if (i == params.length() || (c == ',' && part_depth == 0)) {
+						const LocalDecl decl = _param_decl_in_part(params.substr(part_start, i - part_start), symbol);
+						if (decl.found) {
+							best = decl;
+							best_line = func_line;
+							break;
+						}
+						part_start = i + 1;
+					}
+				}
+			}
+			// Locals declared before the cursor win over earlier ones.
+			for (int i = func_line; i < MIN(cursor_line, lines.size()); i++) {
+				const LocalDecl decl = _local_decl_in_line(lines[i], symbol);
+				if (decl.found && i + 1 >= best_line) {
+					best = decl;
+					best_line = i + 1;
+				}
+			}
+		}
+		if (best.found) {
+			r_result.type = LookupResult::Type::LOCAL_VARIABLE;
+			r_result.description = best.type.is_empty() ? best.kind : best.kind + ": " + best.type;
+			r_result.doc_type = best.type;
+			r_result.value = best.value;
+			r_result.script_path = p_path;
+			r_result.location = best_line;
+			return OK;
+		}
+	}
+
 	for (const IjrPublicFunction &function : ijr_public_functions()) {
 		if (function.name == symbol) {
 			r_result.type = LookupResult::Type::CLASS_METHOD;
@@ -469,6 +678,18 @@ void ijr_editor_language_selftest() {
 		LookupResult result;
 		const Error err = editor.lookup_code(base + "engine_call\n", "engine_call", "res://player.ijr", nullptr, result);
 		check(err == OK && result.class_name == "@Ijr", "lookup prelude helper 'engine_call'");
+	}
+	{
+		const String local_base = "` @extends Node\nclass Player:\n    Public func move(child: self, int(step)) -> nothing:\n        int local = step + 1\n        ";
+		LookupResult result;
+		const Error err = editor.lookup_code(local_base, "local", "res://player.ijr", nullptr, result);
+		check(err == OK && result.type == LookupResult::Type::LOCAL_VARIABLE && result.doc_type == "int" && result.location == 4, "lookup local 'local' -> line 4 with type int");
+	}
+	{
+		const String local_base = "` @extends Node\nclass Player:\n    Public func move(child: self, int(step)) -> nothing:\n        int local = step + 1\n        ";
+		LookupResult result;
+		const Error err = editor.lookup_code(local_base, "step", "res://player.ijr", nullptr, result);
+		check(err == OK && result.type == LookupResult::Type::LOCAL_VARIABLE && result.description == "parameter: int" && result.location == 3, "lookup parameter 'step' -> function line");
 	}
 	{
 		check(editor.find_function("move", base + "return\n") == 5, "find_function('move') returns its zero-based line");
