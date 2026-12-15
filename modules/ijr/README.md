@@ -152,14 +152,14 @@ Injected into every script:
 | `await_signal(target, signal)` | one-shot signal wait; returns the awaitable to `await` (see `await`) |
 | `await_signal_cb(target, signal, callback)` | one-shot wait that calls an Ijr function when the signal fires |
 | `emit_later(target, signal, delay_ms, value)` | test helper: emit a signal after a delay |
-| `vint/vfloat/vbool/vstr/vnull(value)` | typed value for an engine method's `Variant` parameter |
-| `dict_new()` / `dict_get(d, key)` / `dict_set(d, key, value)` | Dictionary handle operations (`dict_has`, `dict_keys`, `dict_values`, `dict_size`, `dict_erase`, `dict_clear`) |
+| `vint/vfloat/vbool/vstr/vstrname/vnull(value)` | typed value for an engine method's `Variant` parameter |
+| `dict_new()` / `dict_get(d, key)` / `dict_set(d, key, value)` | Dictionary handle operations (`dict_has`, `dict_get_or`, `dict_keys`, `dict_values`, `dict_size`, `dict_erase`, `dict_clear`) |
 | `make_callable(target, method)` / `call_callable(c, args...)` | Callable handle: build one from an object + method and invoke it |
 | `__ijr_parse_str_array/int/float(text)` | convert packed-array text to an Ijr array |
 | `call_async(method, callback, args...)` | run a method asynchronously; the callback gets its return value when it completes |
 | `call_future(method, args...)` | run a method asynchronously; returns a handle to poll (`future_done`/`future_result`) or `await` (`await_future`) |
 | `vec2(text)` / `vec3(text)` / `vec4(text)` / `color(text)` | parse engine text into a vector object |
-| `engine_vec2(name)` / `engine_vec3(name)` / `engine_color(name)` | typed engine reads |
+| `engine_vec2(name)` / `engine_vec3(name)` / `engine_vec4(name)` / `engine_color(name)` | typed engine reads |
 
 `print`/`printl` go to Godot's output. `int`, `float`, `bool`, `str` and `null`
 cross the boundary directly; Godot objects cross as string instance-id
@@ -204,6 +204,9 @@ Godot side:
 - `Callable(handle)` with `make_callable(target, method)`, `callable_valid` and
   `call_callable(callable, args...)`.
 - `Rid(handle)` for RID arguments and results (e.g. `get_rid()`).
+- `StrName(name)` is the tagged form of a `StringName` (`strname(text)` /
+  `vstrname(name)`); Ijr has no StringName value kind, so an untyped parameter
+  still receives the plain name.
 
 `__ijr_dict(text)`, `__ijr_callable(text)` and `__ijr_rid(text)` rebuild a
 handle from its text form (also done automatically for declared
@@ -244,6 +247,17 @@ The interpreter is driven through generated dispatch entry points:
 - On reload, live instances switch to the new program while keeping their
   script object.
 
+### Call overhead
+
+Every engine call is a text round trip through the stream protocol. Two
+cheap wins matter in practice: single-argument helpers use `__ijr_host1()`
+(no temporary array and `__ijr_fields` loop), and a host answer is tagged
+`=` when it is a single line, so the prelude returns it without the per-byte
+decode loop. On `bench_test.tscn` (20000 property reads) this takes the
+individual-read path from roughly 1360 ms to roughly 200 ms. `engine_get_many()`
+batches several reads into one host call; it helps when each read is expensive
+but does not beat the lean single-call path for cheap properties.
+
 ## Building and testing
 
 ```sh
@@ -258,6 +272,7 @@ bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res:
 bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res://property_test.tscn
 bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res://reload_test.tscn
 bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res://cross_frame.tscn   # cross-frame await
+bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res://bench_test.tscn   # call overhead
 bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res://net_server.tscn &
 bin/godot.linuxbsd.editor.x86_64 --headless --path modules/ijr/test_project res://net_client.tscn
 
@@ -507,8 +522,11 @@ listed as locals.
   or brackets stay intact.
 - An untyped engine argument coming from Ijr is inferred for structured object
   text, but bare numbers/booleans/strings stay ambiguous and need
-  `vint`/`vfloat`/`vbool`/`vstr`/`vnull`; the reverse direction (engine -> Ijr)
-  keeps the runtime type.
+  `vint`/`vfloat`/`vbool`/`vstr`/`vstrname`/`vnull`; the reverse direction
+  (engine -> Ijr) keeps the runtime type. Automatic wrapping at the call site
+  is not possible: the prelude's `engine_call_*` parameters are `str`, so the
+  Ijr value's type is already gone before the target MethodBind is known, and a
+  `Variant` parameter has no type to wrap to anyway.
 - This Godot version's `EditorLanguage` has no hover-documentation hook;
   go-to-definition (`lookup_code`) covers classes, members, functions, locals
   and parameters.

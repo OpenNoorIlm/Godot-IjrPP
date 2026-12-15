@@ -34,6 +34,14 @@ class VariantTest:
     Public func vec4_probe(child: self, PackedVector4Array(values)) -> str:
         return str(values.size()) + ":" + str(values[1].w)
 
+    ` ---- declared Vector4 parameter (vec4 object) ----
+    Public func vec4_sum(child: self, Vector4(v)) -> str:
+        return str(v.x + v.w)
+
+    ` ---- untyped Vector2 arrives as a Vec2 object ----
+    Public func vec_x(child: self, Dyn(value)) -> str:
+        return str(value.x)
+
     ` ---- Callable target ----
     Public func on_ping(child: self, int(value)) -> int:
         return value + 1
@@ -197,6 +205,21 @@ class VariantTest:
         self.check("vec4 named fields", str(v4.x) + "," + str(v4.w), "1.000000,4.000000")
         f = call_future("vec4_probe", "[(1, 2, 3, 4), (5, 6, 7, 8)]")
         self.check("packed vec4", future_result(f), "2:8.000000")
+        f = call_future("vec4_sum", "(1, 2, 3, 4)")
+        self.check("declared vec4 arg", future_result(f), "5.000000")
+        sn := strname("::strname::hello")
+        self.check("strname class", sn.name, "hello")
+        self.check("dict_get_or", dict_get_or(dv, "nope", "fallback"), "fallback")
+        engine_call_on2(owner_id(), "set_meta", "sn_meta", vstrname("hi"))
+        self.check("vstrname to engine", engine_call_on2(owner_id(), "get_meta", "sn_meta", "null"), "hi")
+
+        ` ===== vector dictionary keys stay addressable =====
+        dvk := dict_new()
+        dict_set(dvk, str(vec2("(1, 2)")), "vv")
+        vk := dict_keys(dvk)
+        self.check("vector key addressable", dict_get(dvk, vk[0]), "vv")
+        f = call_future("vec_x", str(vec2("(3, 4)")))
+        self.check("untyped vec2 object", future_result(f), "3.000000")
 
         engine_call_on(line, "free")
         engine_call_on(code, "free")

@@ -91,6 +91,16 @@ static String _encode_bytes(const String &p_text) {
 	return encoded;
 }
 
+// Answers use a one-char tag: '=' means the text is literal (no newline, so it
+// fits on one line) and 'c' means byte-code encoded. Most answers are single
+// line, so this skips the per-byte decode loop in the prelude.
+static String _encode_answer(const String &p_text) {
+	if (p_text.find("\n") < 0 && p_text.find("\r") < 0) {
+		return "=" + p_text;
+	}
+	return "c" + _encode_bytes(p_text);
+}
+
 // Number of Godot arguments a dispatch entry point for `p_argcount` binds:
 // parameters with defaults past the passed arguments are not read, and a
 // variadic parameter absorbs everything left.
@@ -164,6 +174,9 @@ static String _arg_expression(const Ijr::TypeNode &p_type) {
 	}
 	if (name == "Vector3" || name == "Vector3i") {
 		return "vec3(__ijr_next_arg())";
+	}
+	if (name == "Vector4" || name == "Vector4i") {
+		return "vec4(__ijr_next_arg())";
 	}
 	if (name == "Color") {
 		return "color(__ijr_next_arg())";
@@ -807,12 +820,24 @@ func __ijr_host(op: str, payload: str) -> str:
     printl("__IJR_HOST__" + op + "__" + str(payload.size()) + "__" + payload)
     return __ijr_decode(inputl())
 
+` Single-argument fast path: skips the array + __ijr_fields loop.
+func __ijr_host1(op: str, a: str) -> str:
+    payload := str(a.size()) + ":" + a
+    printl("__IJR_HOST__" + op + "__" + str(payload.size()) + "__" + payload)
+    return __ijr_decode(inputl())
+
 ` Host answers are comma separated byte codes: inputl() only reads one line,
 ` this keeps newlines and arbitrary bytes intact.
 func __ijr_decode(codes: str) -> str:
     text := ""
     start := 0
-    for (int i = 0; i < codes.size(); i++):
+    if (codes.size() > 0):
+        first := int(codes[0])
+        if (first == 61):
+            return codes.substr(1, codes.size() - 1)
+        if (first == 99):
+            start = 1
+    for (int i = start; i < codes.size(); i++):
         if (int(codes[i]) == 44):
             if (i > start):
                 text.push_back(int(codes.substr(start, i - start)))
@@ -862,6 +887,9 @@ func vbool(value: bool) -> str:
 func vstr(value: str) -> str:
     return "::str::" + value
 
+func vstrname(value: str) -> str:
+    return "::strname::" + value
+
 func vnull() -> str:
     return "::null::"
 
@@ -869,13 +897,20 @@ func owner_id() -> str:
     return args[0]
 
 func engine_get(name: str) -> str:
-    return __ijr_host("get", __ijr_fields([name]))
+    return __ijr_host1("get", name)
+
+` One round trip for several property reads.
+func engine_get_many(names: array[str]) -> array[str]:
+    all := [str(names.size())]
+    for (int i = 0; i < names.size(); i++):
+        all.push_back(names[i])
+    return __ijr_parse_fields(__ijr_host("get_many", __ijr_fields(all)))
 
 func engine_set(name: str, value: str) -> nothing:
     __ijr_host("set", __ijr_fields([name, value]))
 
 func engine_call(name: str) -> str:
-    return __ijr_host("call", __ijr_fields([name]))
+    return __ijr_host1("call", name)
 
 func engine_call1(name: str, a: str) -> str:
     return __ijr_host("call", __ijr_fields([name, a]))
@@ -891,6 +926,9 @@ func engine_call_on1(target: str, name: str, a: str) -> str:
 
 func engine_name() -> str:
     return engine_call("get_name")
+
+func now_ms() -> int:
+    return int(__ijr_host("now_ms", ""))
 
 func debug_stack() -> str:
     return __ijr_host("debug_stack", "")
@@ -1107,6 +1145,10 @@ class Callable:
 
 class Rid:
     Public str handle = ""
+
+` Tagged StringName text (Ijr has no StringName value kind).
+class StrName:
+    Public str name = ""
 
 func __ijr_at(numbers: array[float], int(index)) -> float:
     if (index < numbers.size()):
@@ -1382,6 +1424,13 @@ func __ijr_rid(text: str) -> Rid:
     r.handle = __ijr_handle(text)
     return r
 
+func strname(text: str) -> StrName:
+    s := StrName()
+    s.name = text
+    if (text.find("::strname::") == 0):
+        s.name = text.substr(11, text.size() - 11)
+    return s
+
 ` Untyped (Dyn) argument: restore the runtime type the bridge encoded.
 func __ijr_variant(text: str) -> Dyn:
     if (text.find("::int::") == 0):
@@ -1398,6 +1447,14 @@ func __ijr_variant(text: str) -> Dyn:
         return null
     if (text.find("::array::") == 0):
         return __ijr_parse_array(text)
+    if (text.find("Vec2(") == 0):
+        return vec2(text)
+    if (text.find("Vec3(") == 0):
+        return vec3(text)
+    if (text.find("Vec4(") == 0):
+        return vec4(text)
+    if (text.find("Color(") == 0):
+        return color(text)
     if (text.find("Dict(handle=") == 0):
         return __ijr_dict(text)
     if (text.find("Callable(handle=") == 0):
@@ -1420,6 +1477,11 @@ func dict_get_int(d: Dict, key: str) -> int:
 
 func dict_get_float(d: Dict, key: str) -> float:
     return float(dict_get(d, key))
+
+func dict_get_or(d: Dict, key: str, fallback: str) -> str:
+    if (dict_has(d, key)):
+        return dict_get(d, key)
+    return fallback
 
 func dict_set(d: Dict, key: str, value: str) -> nothing:
     __ijr_host("dict_set", __ijr_fields([d.handle, key, value]))
@@ -1546,6 +1608,9 @@ func engine_vec2(name: str) -> Vec2:
 
 func engine_vec3(name: str) -> Vec3:
     return vec3(engine_call(name))
+
+func engine_vec4(name: str) -> Vec4:
+    return vec4(engine_call(name))
 
 func engine_color(name: str) -> Color:
     return color(engine_call(name))
@@ -1857,6 +1922,11 @@ static Variant _parse_builtin_text(const String &p_text, Variant::Type p_type) {
 				return Vector4(_named_number(p_text, "x"), _named_number(p_text, "y"), _named_number(p_text, "z"), _named_number(p_text, "w"));
 			}
 			return Vector4(at(0), at(1), at(2), at(3));
+		case Variant::VECTOR4I:
+			if (p_text.contains("x=")) {
+				return Vector4i((int)_named_number(p_text, "x"), (int)_named_number(p_text, "y"), (int)_named_number(p_text, "z"), (int)_named_number(p_text, "w"));
+			}
+			return Vector4i((int)at(0), (int)at(1), (int)at(2), (int)at(3));
 		case Variant::COLOR:
 			return _parse_color(p_text);
 		case Variant::RECT2: {
@@ -2043,6 +2113,22 @@ String IjrInterpreterBridge::_variant_to_text_typed(const Variant &p_value) {
 			return "::str::" + String(p_value);
 		case Variant::STRING_NAME:
 			return "::strname::" + String(p_value);
+		case Variant::VECTOR2: {
+			const Vector2 v = p_value;
+			return "Vec2(x=" + String::num(v.x, 6) + ", y=" + String::num(v.y, 6) + ")";
+		}
+		case Variant::VECTOR3: {
+			const Vector3 v = p_value;
+			return "Vec3(x=" + String::num(v.x, 6) + ", y=" + String::num(v.y, 6) + ", z=" + String::num(v.z, 6) + ")";
+		}
+		case Variant::VECTOR4: {
+			const Vector4 v = p_value;
+			return "Vec4(w=" + String::num(v.w, 6) + ", x=" + String::num(v.x, 6) + ", y=" + String::num(v.y, 6) + ", z=" + String::num(v.z, 6) + ")";
+		}
+		case Variant::COLOR: {
+			const Color c = p_value;
+			return "Color(a=" + String::num(c.a, 6) + ", b=" + String::num(c.b, 6) + ", g=" + String::num(c.g, 6) + ", r=" + String::num(c.r, 6) + ")";
+		}
 		default:
 			return _variant_to_text(p_value);
 	}
@@ -2287,6 +2373,8 @@ Variant IjrInterpreterBridge::_text_to_variant(const String &p_text, Variant::Ty
 		}
 		case Variant::VECTOR2:
 		case Variant::VECTOR3:
+		case Variant::VECTOR4:
+		case Variant::VECTOR4I:
 		case Variant::COLOR:
 		case Variant::RECT2:
 		case Variant::RECT2I:
@@ -2676,6 +2764,25 @@ std::string IjrInterpreterBridge::_handle_host_op(const std::string &p_op, const
 			return _ss(_variant_to_text(value));
 		}
 		return "";
+	}
+	if (p_op == "get_many") {
+		// fields[0] is the count, then one property name per field. Values are
+		// length-prefixed so one stream line carries all of them.
+		if (fields.empty()) {
+			return "";
+		}
+		const int count = _gs(fields[0]).to_int();
+		String out;
+		for (int i = 0; i < count && (size_t)(i + 1) < fields.size(); i++) {
+			bool valid = false;
+			const Variant value = owner->get(StringName(_gs(fields[i + 1])), &valid);
+			const String text = valid ? _variant_to_text(value) : String("null");
+			out += itos((int64_t)text.utf8().length()) + ":" + text;
+		}
+		return _ss(out);
+	}
+	if (p_op == "now_ms") {
+		return _ss(itos((int64_t)OS::get_singleton()->get_ticks_msec()));
 	}
 	if (p_op == "set") {
 		if (fields.size() >= 2) {
@@ -3317,7 +3424,7 @@ std::shared_ptr<IjrCoopCall> IjrInterpreterBridge::_create_coop_call(const Strin
 		print_line(_gs(p_text));
 	};
 	call->output.host_handler = [this, call](const std::string &p_op, const std::string &p_payload) {
-		call->input.push_line(_ss(_encode_bytes(_gs(_handle_host_op(p_op, p_payload)))));
+		call->input.push_line(_ss(_encode_answer(_gs(_handle_host_op(p_op, p_payload)))));
 	};
 	call->output.return_handler = [call](const std::string &p_payload) {
 		call->returned = true;
@@ -3489,7 +3596,7 @@ Variant IjrInterpreterBridge::_call_impl(const StringName &p_method, const Varia
 		print_line(_gs(p_text));
 	};
 	output.host_handler = [this, &input](const std::string &p_op, const std::string &p_payload) {
-		input.push_line(_ss(_encode_bytes(_gs(_handle_host_op(p_op, p_payload)))));
+		input.push_line(_ss(_encode_answer(_gs(_handle_host_op(p_op, p_payload)))));
 	};
 	output.return_handler = [&returned, &result](const std::string &p_payload) {
 		returned = true;

@@ -1,0 +1,25 @@
+` @extends Node
+` Call-overhead benchmark: the same number of property reads through the
+` per-call stream protocol vs one batched host call.
+
+class Bench:
+    Public func _ready(child: self) -> nothing:
+        names := ["name", "name", "name", "name", "name", "name", "name", "name", "name", "name"]
+        ` warm up both paths
+        for (int i = 0; i < 200; i++):
+            engine_get("name")
+            engine_get_many(names)
+
+        reads := 20000
+        t0 := now_ms()
+        for (int i = 0; i < reads; i++):
+            engine_get("name")
+        t1 := now_ms()
+        t2 := now_ms()
+        for (int i = 0; i < reads // 10; i++):
+            engine_get_many(names)
+        t3 := now_ms()
+
+        printl("bench individual: " + str(t1 - t0) + " ms for " + str(reads) + " reads")
+        printl("bench batched: " + str(t3 - t2) + " ms for " + str(reads) + " reads")
+        engine_call_on(engine_call("get_tree"), "quit")
